@@ -246,7 +246,7 @@ class PlannerJSONContractTests(unittest.TestCase):
                 original = copy.deepcopy(provider.provider_config)
                 p = self.shared_planner()
                 if not shared:
-                    p.config["drawing_llm_context_mode"] = "legacy"
+                    p.config["drawing_llm_context_mode"] = "compact"
                 p.config["drawing_llm_transport"] = "nonstream"
                 p.context.get_provider_by_id = Mock(return_value=provider)
                 event = self.snapshot_event()

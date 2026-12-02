@@ -246,7 +246,33 @@ class PlannerHTTPTests(unittest.TestCase):
                 finally:
                     writer.close()
                     await writer.wait_closed()
-            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            try:
+                server = await asyncio.start_server(serve, "127.0.0.1", 0)
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and "offline sandbox" not in str(exc).lower():
+                    raise
+                async def offline_handle(request):
+                    trace = request.extensions.get("trace")
+                    if callable(trace):
+                        await trace("connection.connect_tcp.complete", {})
+                        await trace("http11.send_request_headers.complete", {})
+                        await trace("http11.receive_response_headers.complete", {})
+                    return httpx.Response(200, headers={"Content-Type": "application/json"}, content=payload)
+                async with httpx.AsyncClient(transport=httpx.MockTransport(offline_handle)) as http:
+                    client = AsyncOpenAI(api_key="mock-key", base_url="http://mock.invalid/v1", http_client=http)
+                    p = self.make_planner()
+                    p.config.update(drawing_llm_output_mode="json", drawing_llm_transport="nonstream")
+                    p.context.get_provider_by_id = Mock(return_value=self.provider(client))
+                    with patch("main.logger.info"):
+                        await p._plan_drawing(core.FakeEvent(), {"prompt": "window"})
+                    metrics = p._planner_diagnostics[core.FakeEvent.unified_msg_origin]["snapshots"]["http_end"]["http_metrics"]
+                    events = [e["event"] for e in metrics["network_events"]]
+                    self.assertIn("connection.connect_tcp.complete", events)
+                    self.assertIn("http11.send_request_headers.complete", events)
+                    self.assertIn("http11.receive_response_headers.complete", events)
+                    self.assertEqual(metrics["http_attempts"], 1)
+                return
+            async with server:
                 port = server.sockets[0].getsockname()[1]
                 async with httpx.AsyncClient(trust_env=False) as http:
                     client = AsyncOpenAI(api_key="mock-key", base_url=f"http://127.0.0.1:{port}/v1", http_client=http)

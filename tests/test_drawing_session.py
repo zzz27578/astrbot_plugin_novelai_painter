@@ -45,21 +45,24 @@ class DrawingSessionTests(unittest.TestCase):
         return p
 
     def cold_context(self, p, history=None):
-        cfg = {"provider_settings": {"computer_use_runtime": "none", "max_context_length": 8,
-            "llm_safety_mode": False}, "timezone": "Asia/Shanghai"}
+        cfg = {
+            "provider_settings": {"computer_use_runtime": "none"},
+            "agent": {"config": {"compression": {"max_context_length": 8}, "persona": {"safety_mode": False}}},
+            "timezone": "Asia/Shanghai",
+        }
         p.context.get_config = Mock(return_value=cfg)
         p.context.persona_manager = SimpleNamespace(resolve_selected_persona=AsyncMock(return_value=(
             "elf-persona", {"prompt": "You are the elf in this chat.", "tools": [], "skills": None,
                 "_begin_dialogs_processed": [{"role": "user", "content": "opening scene"},
-                    {"role": "assistant", "content": "opening response"}]}, None, False)))
+                    {"role": "assistant", "content": "opening response"}]}, False)))
         p.context.subagent_orchestrator = None
-        p.context.get_llm_tool_manager = Mock(return_value=SimpleNamespace(get_full_tool_set=lambda: ToolSet()))
+        p.context.get_llm_tool_manager = Mock(return_value=SimpleNamespace(get_registered_tools=lambda: []))
         p.context.conversation_manager.get_conversation.return_value = SimpleNamespace(
             cid="conversation-1", persona_id="elf-persona", history=json.dumps(history or []))
         return p.context.conversation_manager
 
-    def test_default_shared_and_zero_does_not_disable_native_history(self):
-        self.assertEqual(planner.DEFAULTS["drawing_llm_context_mode"], "shared")
+    def test_default_compact_and_shared_zero_does_not_disable_native_history(self):
+        self.assertEqual(planner.DEFAULTS["drawing_llm_context_mode"], "compact")
         async def run():
             p = self.shared_plugin()
             e = self.drawing_event("画窗边的你n", "shared-n")
@@ -94,9 +97,11 @@ class DrawingSessionTests(unittest.TestCase):
             manager.update_conversation = AsyncMock()
             original = manager.get_conversation.return_value.history
             event = self.drawing_event("/n 画当前场景", "slash")
-            with patch("astrbot.core.astr_main_agent.SkillManager") as skills, \
-                    patch("astrbot.core.astr_main_agent.build_skills_prompt", return_value="Core selected skills"):
-                skills.return_value.list_skills.return_value = [SimpleNamespace(name="painting", source_type="user")]
+            with patch("astrbot.core.astr_agent_runtime.main_agent.persona.SkillManager") as skills, \
+                    patch("astrbot.core.astr_agent_runtime.main_agent.persona.build_skills_prompt", return_value="Core selected skills"):
+                skills.return_value.list_skills.return_value = [
+                    SimpleNamespace(name="painting", source_type="user", resource_ref="user:painting")
+                ]
                 await p._quick_draw(event, "画当前场景")
                 await core.drain_drawing_tasks(p)
             call = p.context.llm_generate.await_args.kwargs
@@ -117,12 +122,15 @@ class DrawingSessionTests(unittest.TestCase):
             p = self.shared_plugin()
             manager = self.cold_context(p)
             manager.get_curr_conversation_id.return_value = None
-            with patch("astrbot.core.astr_main_agent.SkillManager") as skills:
+            with patch("astrbot.core.astr_agent_runtime.main_agent.persona.SkillManager") as skills:
                 skills.return_value.list_skills.return_value = []
                 snapshot = await session.session_snapshot(p.context, core.FakeEvent())
             self.assertIn("elf", snapshot.system)
             manager.get_conversation.assert_not_awaited()
-            self.assertIsNone(p.context.persona_manager.resolve_selected_persona.await_args.kwargs["conversation_persona_id"])
+            p.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(
+                umo="test:group:1",
+                platform_name="aiocqhttp",
+            )
         asyncio.run(run())
 
     def test_trim_whole_turns_and_preserve_tool_pairs_and_pixels(self):
@@ -318,39 +326,6 @@ class DrawingSessionTests(unittest.TestCase):
                 self.assertEqual(client.max_retries, 2)
                 self.assertEqual(provider.provider_config["custom_extra_body"], {})
                 p.context.llm_generate.assert_not_awaited()
-        asyncio.run(run())
-
-    def test_main_http_observer_preserves_body_retries_and_shared_provider(self):
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        async def run():
-            bodies, logs = [], []
-            def handle(request):
-                bodies.append(json.loads(request.content))
-                return httpx.Response(200, json={"id": "mock", "model": "grok-4.7", "created": 0,
-                    "object": "chat.completion", "choices": [{"index": 0, "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "private main answer"}}],
-                    "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
-                        "prompt_tokens_details": {"cached_tokens": 80}}})
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-                client = AsyncOpenAI(api_key="mock-key", base_url="https://mock.invalid/v1", http_client=http, max_retries=2)
-                provider = self.provider(client)
-                await provider.text_chat(prompt="same input", system_prompt="same persona")
-                event = core.FakeEvent()
-                run = SimpleNamespace(context=SimpleNamespace(event=event))
-                runner = SimpleNamespace(run_context=run, provider=provider)
-                with patch.dict(_ACTIVE_AGENT_RUNNERS, {event.unified_msg_origin: runner}):
-                    self.assertTrue(drawing_runtime.observe_main(event, run,
-                        lambda phase, metrics, pid: logs.append((phase, copy.deepcopy(metrics), pid))))
-                    self.assertIsNot(runner.provider, provider)
-                    self.assertEqual(runner.provider.client.max_retries, client.max_retries)
-                    await runner.provider.text_chat(prompt="same input", system_prompt="same persona")
-                    drawing_runtime.restore_observation(event)
-                self.assertIs(runner.provider, provider)
-                self.assertEqual(bodies[0], bodies[1])
-                end = next(row[1] for row in logs if row[0] == "http_end")
-                self.assertEqual(end["usage"]["cached_tokens"], 80)
-                self.assertNotIn("private main answer", str(logs))
-                self.assertFalse(http.is_closed)
         asyncio.run(run())
 
     def test_older_background_completion_cannot_replace_newer_drawing_memory(self):

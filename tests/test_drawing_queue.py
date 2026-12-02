@@ -41,7 +41,7 @@ class DrawingQueueTests(unittest.TestCase):
     def test_continued_chat_and_history_rewrite_preserve_inflight_task_and_own_outfit(self):
         async def run(shared, rewrite):
             p = self.make_planner({"prompt": "window", "subjects": [{"source": "self"}]})
-            p.config["drawing_llm_context_mode"] = "shared" if shared else "legacy"
+            p.config["drawing_llm_context_mode"] = "shared" if shared else "compact"
             manager = p.context.conversation_manager
             initial = await p._story_view(core.FakeEvent("old scene"))
             p._ledger().remember(initial, drawing.card_layers(p.presets[0]), "blue dress, sandals")

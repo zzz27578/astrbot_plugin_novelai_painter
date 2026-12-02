@@ -68,8 +68,8 @@ class ImageLifecycleTests(unittest.TestCase):
                 return "image.png"
             p._call_official.side_effect = image
             e = core.FakeEvent()
-            with patch("main.IMAGE_TOOL_INLINE_SECONDS", 0.01):
-                receipt = await asyncio.wait_for(p.novelai_generate_image(e, "window"), timeout=0.1)
+            with patch.object(p, "_image_tool_budget", return_value=0.01):
+                receipt = await asyncio.wait_for(p.novelai_generate_image(e, prompt="window"), timeout=0.1)
             self.assertIn("status=accepted_background", receipt)
             self.assertEqual(e.get_extra("nai_image_status"), "running")
             p._finish_event.assert_not_awaited()
@@ -94,8 +94,8 @@ class ImageLifecycleTests(unittest.TestCase):
                 await gate.wait()
             p._call_official.side_effect = [p._http_error(503, b""), "image.png"]
             e = core.FakeEvent()
-            with patch("main.IMAGE_TOOL_INLINE_SECONDS", 0.01), patch("main.asyncio.sleep", side_effect=retry_wait):
-                receipt = await asyncio.wait_for(p.novelai_generate_image(e, "window"), 0.1)
+            with patch.object(p, "_image_tool_budget", return_value=0.01), patch("main.asyncio.sleep", side_effect=retry_wait):
+                receipt = await asyncio.wait_for(p.novelai_generate_image(e, prompt="window"), 0.1)
                 self.assertIn("status=accepted_background", receipt)
                 tasks = list(p._image_tasks)
                 gate.set()
@@ -139,8 +139,8 @@ class ImageLifecycleTests(unittest.TestCase):
                 await asyncio.Event().wait()
             p._call_official.side_effect = image
             e = core.FakeEvent()
-            with patch("main.IMAGE_TOOL_INLINE_SECONDS", 0.01):
-                await p.novelai_generate_image(e, "window")
+            with patch.object(p, "_image_tool_budget", return_value=0.01):
+                await p.novelai_generate_image(e, prompt="window")
             await p.terminate()
             self.assertEqual(e.get_extra("nai_image_status"), "cancelled")
             self.assertFalse(p.lock.locked())
@@ -149,7 +149,7 @@ class ImageLifecycleTests(unittest.TestCase):
 
     def test_actual_core_executor_receives_queued_receipt_before_its_deadline(self):
         from astrbot.core.agent.tool import FunctionTool
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
         async def run():
             p = self.make_context_plugin()
             gate = asyncio.Event()
@@ -159,11 +159,9 @@ class ImageLifecycleTests(unittest.TestCase):
             p._call_official.side_effect = image
             e = core.FakeEvent()
             wrapper = SimpleNamespace(context=SimpleNamespace(event=e), tool_call_timeout=0.15)
-            p.context.get_config = Mock(return_value={"provider_settings": {"tool_call_timeout": 0.15}})
             tool = FunctionTool(name="novelai_generate_image", description="draw", parameters={}, handler=p.novelai_generate_image)
-            # Exercise AstrBot's real wait_for(anext(wrapper)) boundary, using
-            # a short configured timeout rather than a minute-long test.
-            results = [r async for r in FunctionToolExecutor._execute_local(tool, wrapper, prompt="window")]
+            with patch.object(p, "_image_tool_budget", return_value=0.08):
+                results = [r async for r in FunctionToolExecutor._execute_local(tool, wrapper, prompt="window")]
             self.assertEqual(len(results), 1)
             self.assertIn("status=accepted_background", results[0].content[0].text)
             self.assertEqual(e.get_extra("nai_image_status"), "running")

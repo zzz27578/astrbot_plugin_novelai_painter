@@ -214,13 +214,24 @@ class StoryLedger:
                 return {}
         return state
 
-    def remember(self, view: StoryView | None, card: dict, outfit: str) -> None:
+    def remember(self, view: StoryView | None, card: dict, outfit: str, *, min_position: int | None = None) -> None:
         if not self.valid(view) or not view.message or not card.get("id"):
             return
         key = (*view.scope, str(card["id"]))
         self.states.pop(key, None)
+        position = len(view.history)
+        if min_position is not None and min_position < len(view.history):
+            position = next(
+                (
+                    i
+                    for i in range(len(view.history) - 1, min_position - 1, -1)
+                    if view.history[i][0] == "user"
+                    and (view.history[i][1] == view.message or view.history[i][1].startswith(view.message + "\n"))
+                ),
+                len(view.history),
+            )
         self.states[key] = {"outfit": outfit, "signature": self.signature(card), "turn": view.turn,
-            "message": view.message, "source_position": len(view.history)}
+            "message": view.message, "source_position": position}
         while len(self.states) > 256:
             self.states.pop(next(iter(self.states)))
 
@@ -240,6 +251,40 @@ SUBJECT_SCHEMA = {
     "allOf": [{"if": {"properties": {"source": {"const": "card"}}, "required": ["source"]},
                "then": {"required": ["preset_id"], "properties": {"preset_id": {"type": "string", "minLength": 1, "pattern": "\\S"}}}}],
 }
+
+ISOLATED_TOOL_DESCRIPTION = (
+    "仅在用户明确要求生成、绘制或修改图片时调用；每条用户消息最多调用一次。"
+    "只需用自然语言填写 intent，角色卡匹配、服饰与英文 Tag 由后台独立规划器完成。"
+    "调用后立即返回受理回执，图片将在生成后直接发送到当前会话；不要重复绘图，也不要编造图片链接。"
+)
+
+ISOLATED_TOOL_PARAMETERS = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "intent": {
+            "type": "string",
+            "description": "用简短自然语言描述本次要画的画面、人物、动作、服饰或改图意图，无需写英文 Tag。",
+        },
+        "operation": {
+            "type": "string",
+            "enum": ["generate", "img2img", "reference"],
+            "description": "默认 generate；仅明确基于参考图修改时选 img2img 或 reference。",
+        },
+        "reference_type": {
+            "type": "string",
+            "enum": ["character", "style", "both"],
+            "description": "reference 模式可选类型，省略继承角色卡设置。",
+        },
+    },
+    "required": ["intent"],
+}
+
+MAIN_DIRECT_TOOL_DESCRIPTION = (
+    "仅在用户明确要求生成、绘制或修改图片时调用；每条用户消息最多生成并发送一张图片。"
+    "先区分绘画对象与当前聊天人设；角色卡只用于选中的绘画角色，绝不默认合并到其他角色。"
+    "已知角色无需提前建卡。图片发送后不再绘图；按当前对话自然回应，不套用上次的出图回复，不将图片设想当成剧情事实。"
+)
 
 TOOL_PARAMETERS = {
     "type": "object", "additionalProperties": False,

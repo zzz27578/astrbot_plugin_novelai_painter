@@ -13,7 +13,7 @@ import drawing
 
 from main import DEFAULT_NEGATIVE, GenerationResult, NovelAIPainterPlugin, ProviderError
 from astrbot.api.provider import LLMResponse, ProviderRequest
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart, dump_messages
 from astrbot.core.message.components import Image
 from astrbot.core.message.message_event_result import MessageChain
 
@@ -28,7 +28,10 @@ def planning_payload(kwargs):
     """Read reference materials and native messages from a captured request."""
     import planner
     contexts = kwargs["contexts"]
-    result = json.loads(contexts[0]["content"][len(planner.MATERIALS_HEADER):])
+    raw = contexts[0]["content"][len(planner.MATERIALS_HEADER):]
+    if planner.MATERIALS_END in raw:
+        raw = raw.split(planner.MATERIALS_END, 1)[0].strip()
+    result = json.loads(raw)
     count = result.pop("dialogue_message_count")
     has_reply = result.pop("current_reply_included")
     result["drawing_request"] = kwargs["prompt"]
@@ -61,6 +64,7 @@ class FakeEvent:
     def plain_result(self, message): return message
     def should_call_llm(self, enabled): self.call_llm = enabled
     def stop_event(self): self.stopped = True
+    def get_ui_interaction(self): return None
 
 
 class CoreTests(unittest.TestCase):
@@ -68,8 +72,10 @@ class CoreTests(unittest.TestCase):
         p = object.__new__(NovelAIPainterPlugin)
         p.config = {"model":"nai-diffusion-5-full", "negative_prompt":DEFAULT_NEGATIVE, "quality_toggle":True, "width":832, "height":1216, "steps":28, "scale":5.0, "sampler":"k_euler_ancestral", "reference_strength":.6, "reference_fidelity":.6, "reference_information_extracted":1.0, "provider":"novelai_official", "invoke_mode":"both", "group_access":"admin_only", "admin_bypass":True, "private_access":"all", "dedupe_window_seconds":30, "queue_timeout":1, "retry_mode":"none", "retry_delay":1, "show_retry_notice":False, "auto_clean_delay":300, "llm_auto_reference":True, "reference_enabled":True, "img2img_enabled":True, "persona_preset_map":{}}
         p.presets = [{"id":"p1", "name":"P1", "positive_prompt":"watercolor, blue eyes, blonde hair, side ponytail, black bodysuit", "negative_prompt":"extra arms", "reference_id":"r1", "reference_type":"style", "lock_positive":True, "positive_strength":1.35, "quality_override":"off"}]
-        # Existing regression cases intentionally exercise the legacy strict mode.
+        # Existing regression cases intentionally exercise main_direct inline strict mode.
         p.config["llm_card_mode"] = "strict"
+        p.config["prompt_writer_mode"] = "main_direct"
+        p.config["tool_async_submit"] = False
         p._recent_jobs = {}
         p._delivered_jobs = {}
         p._llm_tool_claims = {}
@@ -990,21 +996,19 @@ flat cell shading, clean lineart, masterpiece, best quality"""
                 get_conversation=AsyncMock(return_value=SimpleNamespace(persona_id="conversation-persona")),
             )
             persona_manager = SimpleNamespace(
-                resolve_selected_persona=AsyncMock(return_value=("persona-a", {}, "persona-a", False)),
+                resolve_selected_persona=AsyncMock(return_value=("persona-a", {}, False)),
             )
             p.context = SimpleNamespace(
                 conversation_manager=conversation_manager,
                 persona_manager=persona_manager,
-                get_config=Mock(return_value={"provider_settings": {"default_personality": "default-persona"}}),
+                get_config=Mock(return_value={"agent": {"config": {"persona": {"persona_id": "default-persona"}}}}),
             )
             event = FakeEvent()
             preset = await p._resolve_active_preset(event)
             self.assertEqual(preset["id"], "p1")
             persona_manager.resolve_selected_persona.assert_awaited_once_with(
                 umo=event.unified_msg_origin,
-                conversation_persona_id="conversation-persona",
                 platform_name="aiocqhttp",
-                provider_settings={"default_personality": "default-persona"},
             )
         asyncio.run(run())
 
@@ -1017,18 +1021,19 @@ flat cell shading, clean lineart, masterpiece, best quality"""
                 get_conversation=AsyncMock(return_value=None),
             )
             persona_manager = SimpleNamespace(
-                resolve_selected_persona=AsyncMock(return_value=("persona-a", {}, None, False)),
+                resolve_selected_persona=AsyncMock(return_value=("persona-a", {}, False)),
             )
             p.context = SimpleNamespace(
                 conversation_manager=conversation_manager,
                 persona_manager=persona_manager,
-                get_config=Mock(return_value={"provider_settings": {}}),
+                get_config=Mock(return_value={"agent": {"config": {}}}),
             )
             preset = await p._resolve_active_preset(FakeEvent())
             self.assertEqual(preset["id"], "p1")
             conversation_manager.get_conversation.assert_not_awaited()
-            self.assertIsNone(
-                persona_manager.resolve_selected_persona.await_args.kwargs["conversation_persona_id"]
+            persona_manager.resolve_selected_persona.assert_awaited_once_with(
+                umo="test:group:1",
+                platform_name="aiocqhttp",
             )
         asyncio.run(run())
 
@@ -1044,9 +1049,9 @@ flat cell shading, clean lineart, masterpiece, best quality"""
                     get_conversation=AsyncMock(return_value=SimpleNamespace(persona_id="[%None]")),
                 ),
                 persona_manager=SimpleNamespace(
-                    resolve_selected_persona=AsyncMock(return_value=("[%None]", None, None, False)),
+                    resolve_selected_persona=AsyncMock(return_value=("[%None]", None, False)),
                 ),
-                get_config=Mock(return_value={"provider_settings": {"default_personality": "default-persona"}}),
+                get_config=Mock(return_value={"agent": {"config": {"persona": {"persona_id": "default-persona"}}}}),
             )
             preset = await p._resolve_active_preset(FakeEvent())
             self.assertEqual(preset["id"], "p1")
@@ -1222,7 +1227,8 @@ flat cell shading, clean lineart, masterpiece, best quality"""
         p._save_config.assert_not_called()
 
     def test_webui_uses_multi_selector_for_foreach(self):
-        script = Path("pages/settings/app.js").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parent.parent
+        script = (root / "pages/settings/app.js").read_text(encoding="utf-8")
         import re
         self.assertIsNone(re.search(r"(?<!\$)\$\('\[data-config\]'\)\.forEach", script))
         self.assertIsNone(re.search(r"(?<!\$)\$\('\[data-delete\]'\)\.forEach", script))
@@ -1235,7 +1241,10 @@ flat cell shading, clean lineart, masterpiece, best quality"""
         self.assertIn("prompt(string):", doc)
 
         from astrbot.core.provider.register import llm_tools
-        tool = next(item for item in llm_tools.func_list if item.name == "novelai_generate_image")
+        p_sync = self.make_plugin()
+        p_sync.context = SimpleNamespace(get_llm_tool_manager=lambda: llm_tools)
+        p_sync._sync_drawing_tool_state()
+        tool = llm_tools.get_func("novelai_generate_image")
         prompt_schema = tool.parameters.get("properties", {}).get("prompt", {})
         self.assertEqual(prompt_schema.get("type"), "string")
         self.assertEqual(tool.parameters["properties"]["subjects"]["type"], "array")
@@ -1472,7 +1481,7 @@ flat cell shading, clean lineart, masterpiece, best quality"""
             self.assertEqual(req.prompt, "画你在窗前微笑")
             assembled = await req.assemble_context()
             self.assertIn("[NovelAI drawing identities]", drawing.text_content(assembled["content"]))
-            saved = dump_messages_with_checkpoints([Message.model_validate(assembled)])
+            saved = dump_messages([Message.model_validate(assembled)])
             saved_text = drawing.text_content(saved[0]["content"])
             self.assertEqual(saved_text, "画你在窗前微笑\nOther plugin context")
             self.assertNotIn("NovelAI drawing identities", json.dumps(saved))
@@ -1805,9 +1814,10 @@ flat cell shading, clean lineart, masterpiece, best quality"""
                 asyncio.run(run(command, expects_card))
 
     def test_webui_uses_embedded_confirmation_and_wraps_long_text(self):
-        script = Path("pages/settings/app.js").read_text(encoding="utf-8")
-        html = Path("pages/settings/index.html").read_text(encoding="utf-8")
-        css = Path("pages/settings/style.css").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parent.parent
+        script = (root / "pages/settings/app.js").read_text(encoding="utf-8")
+        html = (root / "pages/settings/index.html").read_text(encoding="utf-8")
+        css = (root / "pages/settings/style.css").read_text(encoding="utf-8")
         self.assertNotIn("window.confirm(", script)
         self.assertIn("askConfirmation", script)
         self.assertIn('role="alertdialog"', html)

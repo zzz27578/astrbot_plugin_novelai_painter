@@ -18,18 +18,6 @@ def is_openai(provider):
     return isinstance(config, dict) and "openai" in str(config.get("type", "")).lower()
 
 
-def observed_provider(provider, record):
-    """Observe an existing main call without changing its body/retry policy."""
-    from openai import AsyncOpenAI
-    if not is_openai(provider) or not isinstance(getattr(provider, "client", None), AsyncOpenAI):
-        return None
-    local = copy.copy(provider)
-    local.provider_config = copy.deepcopy(provider.provider_config)
-    client = provider.client
-    local.client = client.with_options(http_client=borrowed_client(client._client, HTTPObservation(record)))
-    return local
-
-
 def select(provider, transport, *, main_streaming=None):
     supported = callable(getattr(provider, "text_chat_stream", None))
     if transport == "stream":
@@ -59,9 +47,8 @@ def request_provider(provider, effort, max_tokens, *, mode=None, record=None, de
         return provider, overrides
     if not is_openai(provider):
         raise planner.PlanError("绘图推理强度和输出预算覆盖仅支持 OpenAI 兼容 Provider；请选择继承/0。", "transport", False)
-    # Arbitrary kwargs are discarded by AstrBot 4.27.3's OpenAI payload
-    # builder. A local config copy makes overrides reach custom_extra_body in
-    # both _query and _query_stream, without modifying the main chat Provider.
+    # A local config copy makes overrides reach custom_extra_body in both
+    # _query and _query_stream, without modifying the main chat Provider.
     local = copy.copy(provider)
     local.provider_config = dict(provider.provider_config)
     base = local.provider_config.get("custom_extra_body", {})

@@ -21,13 +21,20 @@ class DiagnosticsTests(unittest.TestCase):
         return [json.loads(match.group(1)) for call in logger.call_args_list
                 if (match := re.search(r": (\{.*\})$", call.args[0]))]
 
-    def test_registered_schema_requires_complete_direct_drawing_parameters(self):
+    def test_registered_schema_syncs_isolated_and_main_direct_parameters(self):
         from astrbot.core.provider.register import llm_tools
-        tool = next(t for t in llm_tools.func_list if t.name == "novelai_generate_image")
+        p = self.make_plugin()
+        p.context = SimpleNamespace(get_llm_tool_manager=lambda: llm_tools)
+        p.config["prompt_writer_mode"] = "main_direct"
+        p._sync_drawing_tool_state()
+        tool = llm_tools.get_func("novelai_generate_image")
         prompt = tool.parameters["properties"]["prompt"]["description"]
         self.assertIn("本工具直接请求图片服务", prompt)
         self.assertIn("必须提供完整参数", prompt)
-        self.assertNotIn("可只写简短绘图意图", prompt)
+        p.config["prompt_writer_mode"] = "isolated"
+        p._sync_drawing_tool_state()
+        self.assertEqual(set(tool.parameters["properties"]), {"intent", "operation", "reference_type"})
+        self.assertEqual(tool.parameters["required"], ["intent"])
 
     def test_provider_descriptor_does_not_dump_credentials_or_arbitrary_config(self):
         provider = SimpleNamespace(provider_config={"id": "grok", "type": "openai_chat_completion",

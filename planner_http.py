@@ -186,6 +186,15 @@ class ObservedHTTPClient(httpx.AsyncClient):
         return self.delegate.is_closed
 
     def build_request(self, *args, **kwargs):
+        if httpx2 and isinstance(self.delegate, httpx2.AsyncClient):
+            timeout = kwargs.get("timeout")
+            if isinstance(timeout, httpx.Timeout):
+                kwargs = {**kwargs, "timeout": httpx2.Timeout(
+                    connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)}
+        elif httpx2 and isinstance(kwargs.get("timeout"), httpx2.Timeout):
+            timeout = kwargs["timeout"]
+            kwargs = {**kwargs, "timeout": httpx.Timeout(
+                connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)}
         return self.delegate.build_request(*args, **kwargs)
 
     async def send(self, request, *, stream=False, **kwargs):

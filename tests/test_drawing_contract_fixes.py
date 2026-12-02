@@ -13,7 +13,7 @@ import test_core as core
 import test_planner as planning
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.tools.message_tools import SendMessageToUserTool
+from astrbot.core.astr_agent_runtime.tools.message_tools import SendMessageToUserTool
 
 
 class DrawingContractFixes(unittest.TestCase):
@@ -105,30 +105,33 @@ class DrawingContractFixes(unittest.TestCase):
     def test_real_runner_waits_for_delivery_retires_drawing_and_guards_same_batch_placeholder(self):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 
         async def run(mode):
             p = self.make_context_plugin()
             event = core.FakeEvent("画一张你的全身照")
             send = SendMessageToUserTool()
             send.call = AsyncMock(return_value="sent")
-            image = FunctionTool(name="novelai_generate_image", description="draw", parameters=drawing.TOOL_PARAMETERS, handler=p.novelai_generate_image)
+            image = FunctionTool(
+                name="novelai_generate_image",
+                description="draw",
+                parameters=drawing.TOOL_PARAMETERS,
+                handler=p.novelai_generate_image,
+                execution_timeout=0.5,
+            )
             shared = ToolSet([image, send])
             req = ProviderRequest(prompt=event.message, func_tool=shared)
             await p.drawing_identity_context(event, req)
             original_timeout = 0.12
             ctx = SimpleNamespace(messages=[], context=SimpleNamespace(event=event), tool_call_timeout=original_timeout)
-            class Hooks(BaseAgentRunHooks):
-                async def on_tool_start(self, context, tool, args):
-                    await p.drawing_tool_start(event, tool, args)
             runner = ToolLoopAgentRunner()
             await runner.reset(provider=SimpleNamespace(provider_config={}), request=req, run_context=ctx,
-                tool_executor=FunctionToolExecutor(), agent_hooks=Hooks(), tool_schema_mode=mode)
+                tool_executor=FunctionToolExecutor(), agent_hooks=BaseAgentRunHooks(), tool_schema_mode=mode)
             await p.drawing_agent_begin(event, ctx)
             async def delivery(*args):
-                # Cross the old 45/60-second boundary with a scaled timeout.
+                # Cross the runner's default tool_call_timeout using native tool.execution_timeout.
                 await asyncio.sleep(0.16)
-                self.assertGreater(ctx.tool_call_timeout, original_timeout)
+                self.assertEqual(ctx.tool_call_timeout, original_timeout)
                 return "done"
             p._finish_event.side_effect = delivery
             response = LLMResponse("tool", tools_call_name=["novelai_generate_image", "send_message_to_user"],
@@ -153,33 +156,17 @@ class DrawingContractFixes(unittest.TestCase):
             with self.subTest(mode=mode):
                 asyncio.run(run(mode))
 
-    def test_timeout_restore_on_invalid_args_and_cancellation(self):
-        async def run(cancel):
+    def test_native_execution_timeout_synced_without_mutating_run_context(self):
+        async def run():
             p = self.make_context_plugin()
+            tool = FunctionTool(name="novelai_generate_image", description="draw", parameters={}, handler=p.novelai_generate_image)
+            p.context.get_llm_tool_manager = Mock(return_value=SimpleNamespace(get_func=lambda n: tool if n == "novelai_generate_image" else None))
+            p._sync_drawing_tool_state()
+            self.assertEqual(tool.execution_timeout, float(p._image_tool_budget()))
             e = core.FakeEvent()
-            ctx = SimpleNamespace(tool_call_timeout=60)
-            e.set_extra("nai_agent_run_context", ctx)
-            tool = SimpleNamespace(name="novelai_generate_image")
-            await p.drawing_tool_start(e, tool, {})
-            self.assertGreater(ctx.tool_call_timeout, 60)
-            if cancel:
-                started = asyncio.Event()
-                async def image(*args, **kwargs):
-                    started.set()
-                    await asyncio.Event().wait()
-                p._call_official.side_effect = image
-                task = asyncio.create_task(p.novelai_generate_image(e, "window"))
-                await started.wait()
-                task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
-                self.assertFalse(p.lock.locked())
-            else:
-                receipt = await p.novelai_generate_image(e, "window", subjects=[{"source": "wrong"}])
-                self.assertIn("IMAGE_TOOL_ARGUMENT_ERROR", receipt)
-            self.assertEqual(ctx.tool_call_timeout, 60)
-        asyncio.run(run(False))
-        asyncio.run(run(True))
+            receipt = await p.novelai_generate_image(e, prompt="window", subjects=[{"source": "wrong"}])
+            self.assertIn("IMAGE_TOOL_ARGUMENT_ERROR", receipt)
+        asyncio.run(run())
 
     def test_delivery_guard_preserves_other_media_other_sessions_and_other_turns(self):
         async def run():

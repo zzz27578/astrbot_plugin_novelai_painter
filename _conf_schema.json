@@ -1,7 +1,7 @@
 {
   "config_version": {
     "type": "int",
-    "default": 7,
+    "default": 8,
     "invisible": true
   },
   "provider": {
@@ -18,11 +18,31 @@
       "openai_compatible": "OpenAI / NewAPI 兼容"
     }
   },
+  "prompt_writer_mode": {
+    "description": "提示词编写模式",
+    "type": "string",
+    "default": "isolated",
+    "options": [
+      "isolated",
+      "main_direct"
+    ],
+    "labels": {
+      "isolated": "隔离意图解耦（推荐，普通聊天 0 注入）",
+      "main_direct": "主模型直写 Tag（高级）"
+    },
+    "hint": "isolated：主模型只传简短自然语言意图 intent，普通聊天 0 注入、0 查询，后台独立无状态 LLM 负责选卡与写 Tag。main_direct：主模型直接写完整 Tag 和 subjects 参数。"
+  },
+  "tool_async_submit": {
+    "description": "工具异步受理立即返回",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，主模型调用绘图工具完成校验即毫秒级返回受理回执并释放会话锁，规划与生图在后台队列完成；关闭后仅在 main_direct 模式下内联等待出图。"
+  },
   "drawing_llm_provider_id": {
-    "description": "独立绘图 LLM Provider ID（留空关闭）",
+    "description": "独立绘图 LLM Provider ID（留空时 isolated 自动复用当前聊天模型）",
     "type": "string",
     "default": "",
-    "hint": "仅 n 暗号和 /n 使用此模型。n 在主模型完整回复发送后规划，/n 只出图。普通绘图工具始终由主模型直接写参数出图，配置此项不会自动转述。"
+    "hint": "n 暗号与 /n 需要显式配置此模型；isolated 模式下留空会自动复用当前会话聊天模型发起无状态独立调用，不写入主对话历史。"
   },
   "drawing_trigger": {
     "description": "图文双线暗号（留空关闭）", "type": "string", "default": "n",
@@ -59,21 +79,23 @@
     "hint": "排查时开启，在日志与请求快照显示最多 2000 字符的绘图返回内容，可能包含画面描述。默认记录分阶段耗时、Provider、请求大小、图片来源和上游提供的 Token 用量，不记录正文。"
   },
   "drawing_llm_context_messages": {
-    "description": "旧文本模式的最近对话消息数",
+    "description": "轻量模式的最近对话消息数",
     "type": "int",
-    "default": 12,
-    "hint": "仅旧文本模式使用：0-30 条 user/assistant 消息，每条最多 2000 字符；0 不读取旧对话。共享模式按主会话窗口和字符上限取原生消息，不使用此值。"
+    "default": 8,
+    "min": 0,
+    "max": 30,
+    "hint": "轻量 compact 模式使用：仅提取最近 0-30 条纯 user/assistant 文本消息（单条截断 1000 字符），自动剥离工具调用、思考块和临时提示。"
   },
   "drawing_llm_context_mode": {
-    "description": "绘图上下文来源", "type": "string", "default": "shared",
-    "options": ["shared", "legacy"],
-    "labels": {"shared": "共享主会话（推荐）", "legacy": "旧版最近 N 条文本"},
-    "hint": "共享模式：n 使用本轮主 Agent 快照；/n 读取当前会话并使用 AstrBot 同源人设与技能解析。保留原生对话和完整工具记录，不切换聊天模型。"
+    "description": "绘图上下文模式", "type": "string", "default": "compact",
+    "options": ["compact", "shared"],
+    "labels": {"compact": "轻量对话上下文（推荐）", "shared": "共享主会话完整快照（高级）"},
+    "hint": "compact：仅用精简规划指令 + 最近 N 条纯文本对话，token 消耗低。shared：复用主会话人设/历史快照，并对超长工具回执截断至 600 字符。"
   },
   "drawing_llm_context_chars": {
-    "description": "共享绘图上下文字符上限", "type": "int", "default": 48000,
+    "description": "绘图上下文字符上限", "type": "int", "default": 16000,
     "min": 4096, "max": 128000,
-    "hint": "4096-128000 字符。包含人设、原生历史和本轮绘图材料；超过时按完整轮次裁去最旧历史，不拆开工具调用与结果。人设和最新一轮仍超限会明确报错。"
+    "hint": "4096-128000 字符（默认 16000）。超过上限时按最旧消息/轮次裁剪，不拆开工具调用配对。"
   },
   "drawing_llm_queue_timeout": {
     "description": "独立绘图任务排队超时（秒）",

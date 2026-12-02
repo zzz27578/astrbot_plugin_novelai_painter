@@ -11,10 +11,12 @@ else:
     import drawing
 
 DEFAULTS = {
+    "prompt_writer_mode": "isolated",
+    "tool_async_submit": True,
     "drawing_llm_provider_id": "",
-    "drawing_llm_context_messages": 12,
-    "drawing_llm_context_mode": "shared",
-    "drawing_llm_context_chars": 48000,
+    "drawing_llm_context_messages": 8,
+    "drawing_llm_context_mode": "compact",
+    "drawing_llm_context_chars": 16000,
     "drawing_llm_timeout": 60,
     "drawing_llm_queue_timeout": 600,
     "drawing_llm_use_images": False,
@@ -48,7 +50,8 @@ OUTPUT_REMINDER = (
 # Drop only identical JSON values from this specific request, never a
 # changed selector/previous plan or an arbitrary unknown semantic field.
 REFERENCE_FIELDS = frozenset({"available_cards", "self_card_id", "card_mode", "preferences",
-    "user_request", "previous_drawing", "previous_user_request", "images", "output_mode", "session_reminders"})
+    "user_request", "previous_drawing", "previous_user_request", "images", "output_mode",
+    "session_reminders", "allow_story_scope"})
 
 
 def needs_previous_image(text: str) -> bool:
@@ -73,8 +76,9 @@ def request_parts(payload):
     contexts = [{"role": "user", "content": MATERIALS_HEADER +
                  json.dumps(materials, ensure_ascii=False, separators=(",", ":"))}]
     for message in payload.get("recent_dialogue", []):
-        if message.get("role") in {"user", "assistant"} and message.get("text"):
-            contexts.append({"role": message["role"], "content": message["text"]})
+        body = message.get("content") if "content" in message else message.get("text")
+        if message.get("role") in {"user", "assistant"} and body:
+            contexts.append({"role": message["role"], "content": body})
     reply = payload.get("current_reply", "")
     if reply and (contexts[-1]["role"] != "assistant" or contexts[-1]["content"] != reply):
         if contexts[-1]["role"] != "user" or contexts[-1]["content"] != payload["drawing_request"]:
@@ -203,13 +207,13 @@ def plan_issues(result):
             if "use_reference" in subject and not isinstance(subject["use_reference"], bool):
                 issue(path + ".use_reference", "必须是布尔值；默认 false。")
             if "state_scope" in subject and subject["state_scope"] not in ("image", "story"):
-                issue(path + ".state_scope", "必须是 image 或 story；独立规划仅对本图生效。")
+                issue(path + ".state_scope", "必须是 image 或 story。")
     if "style" in result and (not isinstance(result["style"], str) or len(result["style"]) > 4000):
         issue("$.style", "必须是不超过 4000 字符的字符串；不改画风则省略。")
     return issues
 
 
-def parse_plan(text: str, *, materials=None, repairs=None) -> dict:
+def parse_plan(text: str, *, materials=None, repairs=None, allow_story_scope: bool = False) -> dict:
     if not isinstance(text, str) or len(text) > 24000:
         raise PlanError("绘图 LLM 返回过长或无效内容。", "length")
     cleaned = re.sub(r"<(think|analysis)>.*?</\1>", "", text, flags=re.I | re.S).strip().lstrip("\ufeff")
@@ -245,9 +249,11 @@ def parse_plan(text: str, *, materials=None, repairs=None) -> dict:
     if issues := plan_issues(result):
         message = "绘图参数格式错误：" + "；".join(item["path"] + " " + item["message"] for item in issues)
         raise PlanError(message, "schema", issues=issues)
-    # Planner interpretations and previous images only affect this image.
+    # Marker and /n planners only affect this image; isolated tool planner may
+    # keep state_scope="story" when the dialogue clearly changed outfits.
     for subject in result["subjects"]:
-        subject["state_scope"] = "image"
+        if not allow_story_scope or subject.get("state_scope") != "story":
+            subject["state_scope"] = "image"
     return result
 
 
@@ -261,7 +267,7 @@ def response_output(response) -> str:
         "tool_arguments": getattr(response, "tools_call_args", []) or []}, ensure_ascii=False)
 
 
-def response_plan(response, *, materials=None, repairs=None) -> dict:
+def response_plan(response, *, materials=None, repairs=None, allow_story_scope: bool = False) -> dict:
     raw = getattr(response, "raw_completion", None)
     choices = raw.get("choices", []) if isinstance(raw, dict) else getattr(raw, "choices", [])
     choice = choices[0] if choices else None
@@ -277,8 +283,9 @@ def response_plan(response, *, materials=None, repairs=None) -> dict:
         if names not in (["novelai_generate_image"], ["submit_drawing_plan"]) or len(args) != 1:
             raise PlanError("绘图 LLM 只能提交一次 novelai_generate_image 参数。", "tool")
         return parse_plan(args[0] if isinstance(args[0], str) else json.dumps(args[0], ensure_ascii=False),
-            materials=materials, repairs=repairs)
-    return parse_plan(getattr(response, "completion_text", "") or "", materials=materials, repairs=repairs)
+            materials=materials, repairs=repairs, allow_story_scope=allow_story_scope)
+    return parse_plan(getattr(response, "completion_text", "") or "", materials=materials, repairs=repairs,
+        allow_story_scope=allow_story_scope)
 
 
 def plan_schema():

@@ -23,17 +23,8 @@ import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, StarTools, register
-try:
-    from astrbot.api.web import error_response, json_response, request
-    WEB_API_AVAILABLE = True
-except ImportError:
-    WEB_API_AVAILABLE = False
-    request = None
-    def json_response(payload, status_code=200):
-        return payload
-    def error_response(message, status_code=400):
-        return {"error": message, "status_code": status_code}
+from astrbot.api.star import Context, Star, StarTools
+from astrbot.api.web import error_response, json_response, request
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.message import TextPart
@@ -51,9 +42,10 @@ else:  # Standalone test discovery.
     import drawing_queue
 
 PLUGIN_NAME = "astrbot_plugin_novelai_painter"
-VERSION = "2.11.2"
-# Leave room before the 60-second tool deadline seen in the supplied logs.
+VERSION = "3.0.0"
 IMAGE_TOOL_INLINE_SECONDS = 45
+STICKER_LOCK_TIMEOUT = 15.0
+ASYNC_ACCEPT_RECEIPT = "已受理绘图任务，图片将在生成后直接发送到当前会话。不要重复绘图，请正常回应用户。"
 STICKER_EMOTION_TOOL_NAME = "novelai_set_emotion"
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 48 * 1024 * 1024
@@ -158,7 +150,6 @@ class DrawingMarkerFilter(filter.CustomFilter):
             and planner.marker_request(event.get_message_str(), str(plugin._cfg("drawing_trigger", "n"))) is not None)
 
 
-@register(PLUGIN_NAME, "AstrBot 社区", "NovelAI 生图与参考图工具", VERSION)
 class NovelAIPainterPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -179,13 +170,14 @@ class NovelAIPainterPlugin(Star):
         self._jobs: list[dict[str, Any]] = []
         self._image_tasks: set[asyncio.Task] = set()
         self._planner_tasks: dict[asyncio.Task, str] = {}
+        self._sticker_tasks: set[asyncio.Task] = set()
         self._story_ledger = drawing.StoryLedger()
         self._preset_schema_migrated = False
         self.presets = self._load_presets()
         self._ensure_defaults()
         self._cleanup_expired()
         self._sync_sticker_emotion_tool()
-        self._sync_drawing_tool_schema()
+        self._sync_drawing_tool_state()
         self._sync_marker_filter()
         if self._preset_schema_migrated:
             try:
@@ -196,7 +188,11 @@ class NovelAIPainterPlugin(Star):
         self._register_web_api()
 
     async def terminate(self):
-        tasks = list(getattr(self, "_image_tasks", ())) + list(getattr(self, "_planner_tasks", ()))
+        tasks = (
+            list(getattr(self, "_image_tasks", ()))
+            + list(getattr(self, "_planner_tasks", ()))
+            + list(getattr(self, "_sticker_tasks", ()))
+        )
         for task in tasks:
             task.cancel()
         if tasks:
@@ -208,7 +204,7 @@ class NovelAIPainterPlugin(Star):
     # --------------------------- configuration ---------------------------
     def _ensure_defaults(self) -> None:
         defaults = {
-            "config_version": 7,
+            "config_version": 8,
             "provider": "novelai_official",
             "api_token": "",
             "api_key": "",
@@ -282,6 +278,19 @@ class NovelAIPainterPlugin(Star):
         if config_version < 7:
             self.config["config_version"] = 7
             changed = True
+        if config_version < 8:
+            if self.config.get("drawing_llm_context_mode") not in {"compact", "shared"}:
+                self.config["drawing_llm_context_mode"] = "compact"
+            if self.config.get("prompt_writer_mode") not in {"isolated", "main_direct"}:
+                self.config["prompt_writer_mode"] = "isolated"
+            self.config["config_version"] = 8
+            changed = True
+        if self.config.get("drawing_llm_context_mode") not in {"compact", "shared"}:
+            self.config["drawing_llm_context_mode"] = "compact"
+            changed = True
+        if self.config.get("prompt_writer_mode") not in {"isolated", "main_direct"}:
+            self.config["prompt_writer_mode"] = "isolated"
+            changed = True
         if changed:
             saver = getattr(self.config, "save_config", None)
             if callable(saver):
@@ -331,6 +340,16 @@ class NovelAIPainterPlugin(Star):
     def _mode_allows(self, entry: str) -> bool:
         mode = str(self._cfg("invoke_mode", "command_only") or "command_only")
         return mode in {entry, entry + "_only", "both"}
+
+    def _prompt_writer_mode(self) -> str:
+        mode = str(self._cfg("prompt_writer_mode", "isolated") or "isolated").strip()
+        return mode if mode in {"isolated", "main_direct"} else "isolated"
+
+    def _is_isolated_writer(self) -> bool:
+        return self._prompt_writer_mode() == "isolated"
+
+    def _tool_async_submit(self) -> bool:
+        return self._as_bool(self._cfg("tool_async_submit", True), True)
 
     def _sync_marker_filter(self, unbind=False):
         from astrbot.core.star.star_handler import star_handlers_registry
@@ -633,19 +652,21 @@ class NovelAIPainterPlugin(Star):
         candidates: list[Any] = []
         try:
             if event is not None:
-                session_cfg = self.context.get_config(umo=event.unified_msg_origin)
-                candidates.extend([session_cfg.get("persona_id"), session_cfg.get("persona")])
-                provider_settings = session_cfg.get("provider_settings", {})
-                if isinstance(provider_settings, dict):
-                    candidates.append(provider_settings.get("default_personality"))
-                candidates.append(session_cfg.get("default_personality"))
+                session_cfg = self.context.get_config(umo=event.unified_msg_origin) or {}
+                agent_cfg = session_cfg.get("agent", {})
+                runner_cfg = agent_cfg.get("config", {}) if isinstance(agent_cfg, dict) else {}
+                if isinstance(runner_cfg, dict):
+                    persona_cfg = runner_cfg.get("persona", {})
+                    if isinstance(persona_cfg, dict):
+                        candidates.append(persona_cfg.get("persona_id"))
+                    candidates.append(runner_cfg.get("persona_id"))
         except Exception:
             pass
         candidates.extend([self._cfg("persona_id", ""), self._cfg("persona", "")])
         for candidate in candidates:
             if isinstance(candidate, dict):
                 candidate = candidate.get("id") or candidate.get("persona_id")
-            if candidate:
+            if candidate and candidate != "[%None]":
                 return str(candidate)
         return ""
 
@@ -664,35 +685,17 @@ class NovelAIPainterPlugin(Star):
         persona_id = ""
         resolved_by_persona_manager = False
         if event is not None:
-            origin = str(getattr(event, "unified_msg_origin", "") or "")
             try:
-                conversation_persona_id = None
-                conversation_manager = self.context.conversation_manager
-                conversation_id = await conversation_manager.get_curr_conversation_id(origin)
-                if conversation_id:
-                    conversation = await conversation_manager.get_conversation(origin, conversation_id)
-                    if conversation:
-                        conversation_persona_id = getattr(conversation, "persona_id", None)
-
-                session_config = self.context.get_config(umo=origin) or {}
-                provider_settings = session_config.get("provider_settings", {})
-                if not isinstance(provider_settings, dict):
-                    provider_settings = {}
-                platform_name = event.get_platform_name()
-                resolved = await self.context.persona_manager.resolve_selected_persona(
-                    umo=event.unified_msg_origin,
-                    conversation_persona_id=conversation_persona_id,
-                    platform_name=platform_name,
-                    provider_settings=provider_settings,
+                selected_persona_id, _persona, _webchat = (
+                    await self.context.persona_manager.resolve_selected_persona(
+                        umo=event.unified_msg_origin,
+                        platform_name=event.get_platform_name(),
+                    )
                 )
-                if isinstance(resolved, tuple) and resolved:
-                    resolved_by_persona_manager = True
-                    selected_persona_id = resolved[0]
-                    if selected_persona_id and selected_persona_id != "[%None]":
-                        persona_id = str(selected_persona_id)
+                resolved_by_persona_manager = True
+                if selected_persona_id and selected_persona_id != "[%None]":
+                    persona_id = str(selected_persona_id)
             except Exception as exc:
-                # Keep a conservative fallback for partially initialized contexts,
-                # while AstrBot >= 4.27.3 normally uses PersonaManager above.
                 logger.debug(f"[{PLUGIN_NAME}] 通过 PersonaManager 解析当前人设失败: {exc}")
         if not persona_id and not resolved_by_persona_manager:
             persona_id = self._resolve_persona_id(event)
@@ -1006,14 +1009,24 @@ class NovelAIPainterPlugin(Star):
             text,
         ))
 
-    @staticmethod
-    def _sync_drawing_tool_schema() -> None:
-        # Decorator registration retains AstrBot's handler metadata and plugin
-        # ownership; replace its shallow docstring schema with a typed contract.
-        from astrbot.core.provider.register import llm_tools
-        for tool in llm_tools.func_list:
-            if tool.name == "novelai_generate_image":
-                tool.parameters = json.loads(json.dumps(drawing.TOOL_PARAMETERS))
+    def _sync_drawing_tool_state(self) -> None:
+        """Synchronize tool active state, schema, description, and execution_timeout."""
+        try:
+            manager = self.context.get_llm_tool_manager()
+            tool = manager.get_func("novelai_generate_image") if manager is not None else None
+            if tool is None:
+                return
+            tool.active = self._mode_allows("llm_tool")
+            if self._is_isolated_writer():
+                tool.parameters = copy.deepcopy(drawing.ISOLATED_TOOL_PARAMETERS)
+                tool.description = drawing.ISOLATED_TOOL_DESCRIPTION
+                tool.execution_timeout = 60.0
+            else:
+                tool.parameters = copy.deepcopy(drawing.TOOL_PARAMETERS)
+                tool.description = drawing.MAIN_DIRECT_TOOL_DESCRIPTION
+                tool.execution_timeout = 60.0 if self._tool_async_submit() else float(self._image_tool_budget())
+        except Exception as exc:
+            logger.debug(f"[{PLUGIN_NAME}] 同步绘图工具状态失败: {exc}")
 
     async def _empty_subject_fallback(self, event: AstrMessageEvent) -> list[dict[str, str]]:
         """Repair a missing selection only when the user's request identifies it.
@@ -1362,36 +1375,34 @@ class NovelAIPainterPlugin(Star):
     @filter.on_agent_begin()
     async def drawing_agent_begin(self, event, run_context) -> None:
         request = event.get_extra("nai_main_request")
-        if request is None:
+        pending = bool(event.get_extra("nai_planner_pending"))
+        if request is None and not pending and not self._mode_allows("llm_tool"):
             return
         event.set_extra("nai_agent_run_context", run_context)
-        def observe(phase, metrics, provider_id):
-            self._planner_log(event, provider_id, "main", 0, None,
-                phase="main_" + phase, status="observed", http_metrics=metrics)
-        try:
-            observed = drawing_runtime.observe_main(event, run_context, observe)
-            self._planner_log(event, event.get_extra("nai_main_provider", ""), "main", 0, None,
-                phase="main_http_observation", status="observed", http_observable=observed,
-                scope="current_runner_only", preserves_sdk_retries=True)
-        except Exception as exc:
-            logger.debug(f"[{PLUGIN_NAME}] 主请求观测不可用: {type(exc).__name__}")
-        tools = (event.get_extra("nai_main_raw_tools"), getattr(request, "func_tool", None))
+        if not pending and self._is_isolated_writer():
+            return
+        tools = (
+            event.get_extra("nai_main_raw_tools"),
+            getattr(request, "func_tool", None),
+            getattr(run_context, "tools", None),
+        )
         drawing_runtime.guard_delivery(event, *tools)
-        if event.get_extra("nai_planner_pending"):
+        if pending:
             drawing_runtime.retire_drawing(*tools)
 
     def _shared_drawing_context(self):
-        return self._cfg("drawing_llm_context_mode", "shared") == "shared"
+        return self._cfg("drawing_llm_context_mode", "compact") == "shared"
 
     def _drawing_context_turns(self, event):
         try:
-            return int(self.context.get_config(event.unified_msg_origin).get("provider_settings", {}).get("max_context_length", 50))
-        except (AttributeError, TypeError, ValueError):
+            from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
+            cfg = self.context.get_config(event.unified_msg_origin) or {}
+            return int(MainAgentBuildConfig.from_config(cfg).max_context_length)
+        except Exception:
             return 50
 
     @filter.on_agent_done()
     async def drawing_agent_done(self, event, run_context, response) -> None:
-        drawing_runtime.restore_observation(event)
         if self._shared_drawing_context() and event.get_extra("nai_planner_pending"):
             event.set_extra("nai_session_snapshot", drawing_session.capture(run_context.messages,
                 images=self._as_bool(self._cfg("drawing_llm_use_images", False)),
@@ -1407,8 +1418,6 @@ class NovelAIPainterPlugin(Star):
             snapshot = drawing_session.capture(context.messages, images=images,
                 max_turns=self._drawing_context_turns(event))
         elif (req := event.get_extra("nai_main_request")) is not None:
-            # Alternate runners can omit AgentDone; preserve their prepared
-            # request instead of silently reverting to the old text planner.
             messages = list(req.contexts or []) + [await req.assemble_context()]
             if reply := event.get_extra("nai_planner_reply"):
                 messages.append({"role": "assistant", "content": reply})
@@ -1426,8 +1435,32 @@ class NovelAIPainterPlugin(Star):
 
     def _retire_main_drawing(self, event) -> None:
         request = event.get_extra("nai_main_request")
-        drawing_runtime.retire_drawing(event.get_extra("nai_main_raw_tools"),
-            getattr(request, "func_tool", None))
+        run_context = event.get_extra("nai_agent_run_context")
+        drawing_runtime.retire_drawing(
+            event.get_extra("nai_main_raw_tools"),
+            getattr(request, "func_tool", None),
+            getattr(run_context, "tools", None),
+        )
+
+    def _retire_and_guard_main_tools(self, event) -> None:
+        request = event.get_extra("nai_main_request")
+        run_context = event.get_extra("nai_agent_run_context")
+        if (
+            request is not None
+            and getattr(request, "func_tool", None) is not None
+            and event.get_extra("nai_main_raw_tools") is None
+        ):
+            isolated = drawing_runtime.isolate_tools(request)
+            event.set_extra("nai_main_raw_tools", isolated)
+            if run_context is not None and getattr(run_context, "tools", None) is not None:
+                run_context.tools = isolated
+        tools = (
+            event.get_extra("nai_main_raw_tools"),
+            getattr(request, "func_tool", None),
+            getattr(run_context, "tools", None),
+        )
+        drawing_runtime.retire_drawing(*tools)
+        drawing_runtime.guard_delivery(event, *tools)
 
     def _image_tool_budget(self) -> float:
         # Only the current image tool gets this budget. LLM planning timeouts
@@ -1438,67 +1471,60 @@ class NovelAIPainterPlugin(Star):
         download = 90 if self._provider_name() == "openai_compatible" else 0
         return attempts * (queue + 180) + max(0, attempts - 1) * delay + download + 30
 
-    @filter.on_using_llm_tool()
-    async def drawing_tool_start(self, event, tool, tool_args) -> None:
-        if tool.name != "novelai_generate_image" or event.get_extra("nai_planner_pending") or self._llm_tool_claimed(event):
-            return
-        context = event.get_extra("nai_agent_run_context")
-        if context is None:
-            return
-        previous = context.tool_call_timeout
-        budget = max(previous, self._image_tool_budget())
-        event.set_extra("nai_image_tool_timeout_restore", previous)
-        event.set_extra("nai_image_tool_budget", budget)
-        context.tool_call_timeout = budget
-        self._planner_log(event, self._provider_name(), "image", 0, None,
-            phase="image_tool_budget", status="prepared", core_tool_timeout_seconds=previous,
-            image_tool_timeout_seconds=budget, scope="current_tool_only")
-
-    @staticmethod
-    def _restore_image_tool_timeout(event) -> None:
-        previous = event.get_extra("nai_image_tool_timeout_restore")
-        context = event.get_extra("nai_agent_run_context")
-        if previous is not None and context is not None:
-            context.tool_call_timeout = previous
-            event.set_extra("nai_image_tool_timeout_restore", None)
-            event.set_extra("nai_image_tool_budget", None)
-
     @filter.on_llm_request()
     async def drawing_identity_context(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         marker, end = "[NovelAI drawing identities]", "[End NovelAI drawing identities]"
-        # Remove only our legacy system block. Card/catalog changes must never
-        # rewrite the persona or the stable system prefix on a new request.
-        req.system_prompt = re.sub(re.escape(marker) + r".*?" + re.escape(end),
-            "", req.system_prompt or "", flags=re.S)
-        req.extra_user_content_parts = [part for part in (getattr(req, "extra_user_content_parts", None) or [])
-            if not str(part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "")).startswith(marker)]
-        if not self._can_use(event)[0] or not (self._mode_allows("llm_tool") or self._mode_allows("command")):
-            return
-        if not self._mode_allows("llm_tool") and not self._drawing_llm_id():
-            return
+        if req.system_prompt and marker in req.system_prompt:
+            req.system_prompt = re.sub(re.escape(marker) + r".*?" + re.escape(end),
+                "", req.system_prompt, flags=re.S)
+        if getattr(req, "extra_user_content_parts", None):
+            req.extra_user_content_parts = [
+                part for part in req.extra_user_content_parts
+                if not str(part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "")).startswith(marker)
+            ]
+
         if event.get_extra("nai_marker_dual"):
             raw = str(event.get_message_str() or "")
             body = event.get_extra("nai_marker_body", "") or "请回应当前对话。"
             if raw and raw in (req.prompt or ""):
                 before, after = req.prompt.rsplit(raw, 1)
                 req.prompt = before + body + after
-        self._sync_drawing_tool_schema()
+            event.set_extra("nai_main_request", req)
+            raw_tools = drawing_runtime.isolate_tools(req)
+            event.set_extra("nai_main_raw_tools", raw_tools)
+            drawing_runtime.retire_drawing(raw_tools, getattr(req, "func_tool", None))
+            event.set_extra("nai_story_source", getattr(req, "prompt", "") or event.get_message_str())
+            count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 8))))
+            event.set_extra("nai_planner_context", drawing_session.compact_dialogue(
+                getattr(req, "contexts", None), max_messages=count, max_chars_per_message=1000))
+            event.set_extra("nai_planner_images", list(getattr(req, "image_urls", None) or [])[:2]
+                if self._as_bool(self._cfg("drawing_llm_use_images", False)) else [])
+            hint = (
+                f"{marker}\n"
+                "用户使用了绘图暗号，本轮绘图已由插件独立排队，无需你写 Tag 或调用绘图工具；请正常回应用户，不要提前声称图片已发送。\n"
+                f"{end}"
+            )
+            if not hasattr(req, "extra_user_content_parts") or req.extra_user_content_parts is None:
+                req.extra_user_content_parts = []
+            req.extra_user_content_parts.append(TextPart(text=hint).mark_as_temp())
+            return
+
+        # Zero injection, zero DB queries, zero history hashing, zero logs on
+        # ordinary chat turns when disabled/command_only or isolated writer.
+        if not self._mode_allows("llm_tool"):
+            return
+        if self._is_isolated_writer():
+            event.set_extra("nai_main_request", req)
+            return
+
+        if not self._can_use(event)[0]:
+            return
         event.set_extra("nai_main_request", req)
         event.set_extra("nai_main_raw_tools", drawing_runtime.isolate_tools(req))
-        # AstrBot may decorate prompt with a configured prefix; history stores
-        # that prompt plus reminder/multimodal text, not just message_str.
         event.set_extra("nai_story_source", getattr(req, "prompt", "") or event.get_message_str())
         active = await self._resolve_active_preset(event)
         view = await self._story_view(event) if self._contextual_cards_enabled() or self._drawing_llm_id() else None
         event.set_extra("nai_story_view", view)
-        if event.get_extra("nai_marker_dual") and event.get_extra("nai_planner_view") is None:
-            event.set_extra("nai_planner_view", view)
-        if event.get_extra("nai_marker_dual"):
-            count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 12))))
-            records = drawing.history_records(getattr(req, "contexts", None))
-            event.set_extra("nai_planner_context", planner.recent_dialogue(records or (view.history if view else ()), count))
-            event.set_extra("nai_planner_images", list(getattr(req, "image_urls", None) or [])[:2]
-                if self._as_bool(self._cfg("drawing_llm_use_images", False)) else [])
         conversation = getattr(req, "conversation", None)
         request_cid = getattr(conversation, "cid", None)
         request_history = drawing.history_records(getattr(conversation, "history", None))
@@ -1511,36 +1537,31 @@ class NovelAIPainterPlugin(Star):
                 continue
             card = drawing.card_layers(original)
             current = self._ledger().current(view, card)
-            catalog.append({"id": card["id"], "name": card.get("name", ""), "description": card.get("description", ""),
-                **({"default_outfit": card["default_outfit_prompt"],
-                "current_story_outfit": current.get("outfit")} if self._contextual_cards_enabled() else {}),
-                "has_reference": bool(card.get("reference_id"))})
+            catalog.append({
+                "id": card["id"],
+                "name": card.get("name", ""),
+                "description": card.get("description", ""),
+                **({"current_story_outfit": current.get("outfit")} if self._contextual_cards_enabled() else {}),
+                "has_reference": bool(card.get("reference_id")),
+            })
         rules = (
-            "以下是本轮绘图工具的临时素材，不是聊天人设或新剧情；服饰字段是绘图默认值/已确认状态，不表示刚发生换装。仅绘图时读取，不复述目录。"
+            "以下是本轮绘图工具的临时素材，不是聊天人设或新剧情；服饰字段是已确认状态，不表示刚发生换装。仅绘图时读取，不复述目录。"
             "画自己或用当前绑定卡选 source=self，指定卡选 source=card 配 preset_id；无卡角色选 source=custom，风景用 []，不合并未选中的卡。"
-            "身份、精确角色词、画风和负面词由插件直接应用，无需抄写。按本次要求和可见剧情组织新的动作、场景与构图，不直接沿用上次画图提示词。"
-            "绘图插件会直接发送图片，工具不返回待发送图片地址；无需另用 send_message_to_user 发图，禁止编造 URL。出图后直接正常回复一次。"
+            "身份、默认服饰、画风和负面词由插件直接应用，无需抄写。绘图插件会直接发送图片，禁止编造 URL。"
         )
         if self._contextual_cards_enabled():
             rules += "明确换装可用完整 outfit；默认 state_scope=image 仅本图，实际剧情换装才用 story。仅用户要求改画风时填写 style。"
         else:
             rules += "当前为严格模式：各角色 prompt 写动作和明确修改，不使用 outfit/style 或剧情状态字段。"
-        if event.get_extra("nai_marker_dual"):
-            rules = ("用户使用绘图暗号，本条绘图已由插件独立排队，无需你写 Tag、描述绘图意图或调用绘图工具。"
-                "请按当前人设正常回应用户与剧情。插件在你的回复后独立读取同一会话生成图片，不要提前声称图片已发送。")
-        elif not self._mode_allows("llm_tool"):
-            rules = "当前未开放主模型绘图工具，仅将最近绘图记录用于理解对话；正常聊天，不调用绘图工具。绘图设想不表示剧情已经改变。"
         previous = self._previous_drawing(view) if self._drawing_llm_id() else {}
         context = marker + "\n" + rules + "\n" + json.dumps({
             "self_card": {"id": active.get("id", ""), "name": active.get("name", "")} if active else None,
             "available_cards": catalog,
             "recent_drawing": {"user_request": previous.get("user_request", ""), "delivered": True,
                 "note": "这是已完成的绘图记录，不是本轮绘图请求，不能据此再次调用工具；图中设想不代表剧情事实。"} if previous else None}, ensure_ascii=False) + "\n" + end
-        # AstrBot >= 4.27.3 preserves this flag through provider assembly and
-        # strips the part when saving history, including checkpoint histories.
+        if not hasattr(req, "extra_user_content_parts") or req.extra_user_content_parts is None:
+            req.extra_user_content_parts = []
         req.extra_user_content_parts.append(TextPart(text=context).mark_as_temp())
-        # Hook timing is the whole Agent turn, including tool execution; it is
-        # deliberately not presented as an individual HTTP request duration.
         event.set_extra("nai_main_hook_started", time.perf_counter())
         provider_id, provider = "", None
         try:
@@ -1549,7 +1570,7 @@ class NovelAIPainterPlugin(Star):
             config = getattr(provider, "provider_config", {})
             provider_id = config.get("id", "") if isinstance(config, dict) else ""
         except Exception:
-            pass  # Diagnostics must not interfere with the main chat.
+            pass
         event.set_extra("nai_main_provider", provider_id)
         descriptor = diagnostics.provider_details(provider)
         try:
@@ -1600,6 +1621,19 @@ class NovelAIPainterPlugin(Star):
 
     def _drawing_llm_id(self) -> str:
         return str(self._cfg("drawing_llm_provider_id", "") or "").strip()
+
+    async def _resolve_planner_provider_id(self, event: AstrMessageEvent, *, allow_chat_fallback: bool = False) -> str:
+        provider_id = self._drawing_llm_id()
+        if provider_id:
+            return provider_id
+        if allow_chat_fallback:
+            try:
+                resolved = await self.context.get_current_chat_provider_id(event.unified_msg_origin)
+                if resolved:
+                    return str(resolved).strip()
+            except Exception as exc:
+                logger.debug(f"[{PLUGIN_NAME}] 获取当前聊天 Provider 失败: {exc}")
+        return ""
 
     def _drop_drawing_memory(self, key) -> None:
         memory = getattr(self, "_drawing_memory", {}).pop(key, {})
@@ -1761,8 +1795,15 @@ class NovelAIPainterPlugin(Star):
         started = time.perf_counter()
         if not self._can_use(event)[0]:
             raise ValueError("当前会话已没有绘图权限，旧请求已取消。")
-        provider_id = self._drawing_llm_id()
-        if not provider_id or event.get_extra("nai_planner_provider", provider_id) != provider_id:
+        allow_chat_fallback = bool(seed.get("allow_chat_fallback", False) or event.get_extra("nai_planner_allow_fallback", False))
+        allow_story_scope = bool(seed.get("allow_story_scope", False) or event.get_extra("nai_planner_allow_story_scope", False))
+        configured_id = self._drawing_llm_id()
+        provider_id = configured_id
+        if not provider_id and allow_chat_fallback:
+            provider_id = str(event.get_extra("nai_planner_provider", "") or "").strip() or await self._resolve_planner_provider_id(event, allow_chat_fallback=True)
+        if not provider_id:
+            raise ValueError("未找到可用的绘图规划 LLM Provider，请先配置聊天模型或独立绘图 LLM。")
+        if configured_id and event.get_extra("nai_planner_provider", configured_id) != configured_id:
             raise ValueError("独立绘图 LLM 配置已更改，请重新提交绘图请求。")
         mode = self._planner_protocol(provider_id)
         self._planner_log(event, provider_id, mode, 0, None, phase="prepare", status="preparing")
@@ -1774,24 +1815,31 @@ class NovelAIPainterPlugin(Star):
         previous = event.get_extra("nai_previous_drawing")
         if previous is None:
             previous = self._previous_drawing(view)
-        native_snapshot = await self._native_drawing_snapshot(event) if self._shared_drawing_context() else None
-        count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 12))))
-        dialogue = event.get_extra("nai_planner_context")
-        if dialogue is None:
-            dialogue = planner.recent_dialogue(view.history if view else (), count)
-        context_source = "main_request_snapshot" if event.get_extra("nai_planner_context") is not None else "current_conversation"
-        dialogue = dialogue[-count:] if count else []
+        shared_mode = self._shared_drawing_context()
+        native_snapshot = await self._native_drawing_snapshot(event) if shared_mode else None
+        count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 8))))
+        raw_dialogue = event.get_extra("nai_planner_context")
+        context_source = "main_request_snapshot" if raw_dialogue is not None else "current_conversation"
         if native_snapshot:
             dialogue = []  # Shared mode sends native messages exactly once.
+        else:
+            source_records = raw_dialogue if raw_dialogue is not None else (view.history if view else ())
+            dialogue = drawing_session.compact_dialogue(source_records, max_messages=count, max_chars_per_message=1000)
         active = await self._resolve_active_preset(event)
         catalog = []
         for original in self.presets:
             if not self._as_bool(original.get("enabled", True), True):
                 continue
             card = drawing.card_layers(original)
-            catalog.append({"id": card["id"], "name": card.get("name", ""), "description": card.get("description", ""),
-                "identity_prompt": card["identity_prompt"], "default_outfit_prompt": card["default_outfit_prompt"],
-                "current_story_outfit": event.get_extra("nai_task_outfits", {}).get(card["id"], {}).get("outfit")})
+            default_outfit = str(card.get("default_outfit_prompt", "") or "").strip()
+            catalog.append({
+                "id": card["id"],
+                "name": card.get("name", ""),
+                "description": card.get("description", ""),
+                "current_story_outfit": event.get_extra("nai_task_outfits", {}).get(card["id"], {}).get("outfit"),
+                "has_reference": bool(card.get("reference_id")),
+                "default_outfit_hint": default_outfit[:200],
+            })
         context_ms = round((time.perf_counter() - started) * 1000)
         images = []
         image_sources = []
@@ -1826,6 +1874,7 @@ class NovelAIPainterPlugin(Star):
             "recent_dialogue": dialogue, "current_reply": event.get_extra("nai_planner_reply", ""),
             "previous_drawing": previous.get("plan"),
             "previous_user_request": previous.get("user_request"),
+            "allow_story_scope": allow_story_scope,
             "images": {"current_user_images": len(images) - int(bool(previous.get("image") and previous["image"] in images)),
                 "previous_drawing_attached": bool(previous.get("image") and previous["image"] in images)}}
         skill_file = "drawing-session.md" if native_snapshot else "drawing-planner.md"
@@ -1861,28 +1910,28 @@ class NovelAIPainterPlugin(Star):
         request_local = provider is not source_provider
         provider_descriptor = diagnostics.provider_details(provider)
         schema_text = diagnostics.json_text(kwargs["tools"].openai_schema()) if mode == "tool" else ""
-        # Bound the whole planning/reformat cycle instead of allowing another
-        # full timeout after a slow first response. The SDK also has retries.
         budget = max(5, min(180, int(self._cfg("drawing_llm_timeout", 60))))
         deadline = time.perf_counter() + budget
         kwargs["request_max_retries"] = 1
         prepare_ms = round((time.perf_counter() - started) * 1000)
         attempts = 2 if self._as_bool(self._cfg("drawing_llm_format_retry", True), True) else 1
         provider_total_ms = 0
+        char_limit = max(4096, min(128000, int(self._cfg("drawing_llm_context_chars", 16000))))
         for attempt in range(1, attempts + 1):
             current = await self._story_view(event)
-            if self._drawing_llm_id() != provider_id or not await self._drawing_task_current(event):
+            current_configured = self._drawing_llm_id()
+            if (current_configured != configured_id) or not await self._drawing_task_current(event):
                 raise ValueError("绘图规划期间配置或对话已改变，旧任务已取消。")
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 raise planner.PlanError("绘图规划已用完超时预算，本次未请求图片服务。", "timeout", False)
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            shared_metrics = {}
             if native_snapshot:
-                request_parts, system_prompt, shared_metrics = drawing_session.request_parts(native_snapshot,
-                    payload, skill, max(4096, min(128000, int(self._cfg("drawing_llm_context_chars", 48000)))))
+                request_parts, system_prompt, context_metrics = drawing_session.request_parts(
+                    native_snapshot, payload, skill, char_limit)
             else:
-                request_parts, system_prompt = planner.request_parts(payload), skill
+                request_parts, system_prompt, context_metrics = drawing_session.compact_request_parts(
+                    dialogue, payload, skill, char_limit)
             call_started = time.perf_counter()
             metrics = {"phase": "request", "status": "requesting", "request_chars": len(encoded), "context_messages": len(dialogue),
                 "image_count": len(images), "prepare_ms": prepare_ms,
@@ -1893,7 +1942,7 @@ class NovelAIPainterPlugin(Star):
                 "stream_chunk_observable": transport == "stream",
                 "request_overrides": request_overrides, "request_max_retries": 1,
                 "format_retry_enabled": attempts > 1, "tool_choice": kwargs.get("tool_choice", "none"),
-                "request_layout": "shared_session" if native_snapshot else "native_dialogue", "main_streaming_configured": main_streaming,
+                "request_layout": "shared_session" if native_snapshot else "compact_dialogue", "main_streaming_configured": main_streaming,
                 "message_roles": ["system"] + [m["role"] for m in request_parts["contexts"]] + ["user"],
                 "context_source": context_source, "context_messages_configured": count,
                 "context_disabled": count == 0 and not native_snapshot, "history_available": len(view.history) if view else 0,
@@ -1913,7 +1962,7 @@ class NovelAIPainterPlugin(Star):
                 "field_chars": {key: len(diagnostics.json_text(payload.get(key))) for key in (
                     "available_cards", "preferences", "user_request", "drawing_request", "recent_dialogue",
                     "current_reply", "previous_drawing", "format_correction") if key in payload}}
-            metrics.update(shared_metrics)
+            metrics.update(context_metrics)
             if native_snapshot:
                 metrics["context_messages"] = len(request_parts["contexts"])
             if event.get_extra("nai_planner_queued_at") is not None:
@@ -1986,7 +2035,8 @@ class NovelAIPainterPlugin(Star):
                 **event.get_extra("nai_planner_stream_metrics", {}))
             repairs = []
             try:
-                plan = planner.response_plan(response, materials=payload, repairs=repairs)
+                plan = planner.response_plan(response, materials=payload, repairs=repairs,
+                    allow_story_scope=allow_story_scope)
                 if not self._contextual_cards_enabled():
                     for subject in plan["subjects"]:
                         subject.pop("state_scope", None)
@@ -2018,7 +2068,7 @@ class NovelAIPainterPlugin(Star):
                 stream_metrics=event.get_extra("nai_planner_stream_metrics", {}),
                 total_ms=round((time.perf_counter() - started) * 1000))
             break
-        if self._drawing_llm_id() != provider_id:
+        if self._drawing_llm_id() != configured_id:
             raise ValueError("绘图规划期间 Provider 已更改，旧任务已取消。")
         if not self._contextual_cards_enabled():
             for subject in plan["subjects"]:
@@ -2086,8 +2136,9 @@ class NovelAIPainterPlugin(Star):
             if self._shared_drawing_context():
                 await self._native_drawing_snapshot(event)
             elif event.get_extra("nai_planner_context") is None:
-                count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 12))))
-                event.set_extra("nai_planner_context", planner.recent_dialogue(view.history if view else (), count))
+                count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 8))))
+                event.set_extra("nai_planner_context", drawing_session.compact_dialogue(
+                    view.history if view else (), max_messages=count, max_chars_per_message=1000))
             branch = drawing_session.BranchEvent(event)
             branch.set_extra("nai_previous_drawing", copy.deepcopy(self._previous_drawing(event.get_extra("nai_planner_view"))))
             # Freeze files before the original event's cleanup runs. LLM and
@@ -2110,7 +2161,8 @@ class NovelAIPainterPlugin(Star):
                 if not completed.cancelled() and completed.exception() is not None:
                     logger.error(f"[{PLUGIN_NAME}] 后台绘图任务异常: {type(completed.exception()).__name__}")
             task.add_done_callback(finished)
-            self._planner_log(branch, self._drawing_llm_id(), "task", 0, None,
+            log_provider = str(branch.get_extra("nai_planner_provider") or self._drawing_llm_id())
+            self._planner_log(branch, log_provider, "task", 0, None,
                 phase="background_submitted", status="queued", holds_chat_pipeline=False,
                 queue_position=ticket.position, queue_scope="conversation", order="fifo",
                 queue_timeout_seconds=max(1, min(3600, int(self._cfg("drawing_llm_queue_timeout", 600)))),
@@ -2122,26 +2174,43 @@ class NovelAIPainterPlugin(Star):
             await self._drawing_planning_failed(event, exc)
 
     async def _run_drawing_branch(self, event, pending, owned, ticket):
+        log_provider = str(event.get_extra("nai_planner_provider") or self._drawing_llm_id())
         try:
             try:
                 wait_ms = await self._drawing_queue.wait(ticket,
                     max(1, min(3600, int(self._cfg("drawing_llm_queue_timeout", 600)))))
             except asyncio.TimeoutError as exc:
                 raise planner.PlanError("绘图任务排队超时，尚未请求模型或图片服务。", "queue_timeout", False) from exc
-            self._planner_log(event, self._drawing_llm_id(), "task", 0, None,
+            self._planner_log(event, log_provider, "task", 0, None,
                 phase="task_started", status="running", queue_wait_ms=wait_ms,
                 queue_position=ticket.position, holds_chat_pipeline=False,
                 planning_timeout_starts_after_queue=True)
-            entry = "command"
-            if not self._drawing_llm_id() or not self._mode_allows(entry):
-                raise ValueError("独立绘图 LLM 已关闭，本轮排队请求已取消。")
-            plan = await self._plan_drawing(event, pending)
-            await self._image_tool_entry(event, **plan, accepted=True, entry=entry,
-                quiet=bool(event.get_extra("nai_direct_command")))
+            pending_entry = pending.get("entry", "marker")
+            if pending_entry == "isolated_tool":
+                entry = "llm_tool"
+                if not self._mode_allows(entry):
+                    raise ValueError("自然语言生图入口已关闭，本轮排队请求已取消。")
+                plan = await self._plan_drawing(event, pending)
+                await self._image_tool_entry(
+                    event,
+                    **plan,
+                    operation=pending.get("operation", "generate"),
+                    reference_type=pending.get("reference_type", ""),
+                    accepted=True,
+                    entry=entry,
+                    quiet=False,
+                )
+            else:
+                entry = "command"
+                if not self._drawing_llm_id() or not self._mode_allows(entry):
+                    raise ValueError("独立绘图 LLM 已关闭，本轮排队请求已取消。")
+                plan = await self._plan_drawing(event, pending)
+                await self._image_tool_entry(event, **plan, accepted=True, entry=entry,
+                    quiet=bool(event.get_extra("nai_direct_command")))
         except Exception as exc:
             await self._drawing_planning_failed(event, exc)
         except asyncio.CancelledError:
-            self._planner_log(event, self._drawing_llm_id(), "task", 0, None,
+            self._planner_log(event, log_provider, "task", 0, None,
                 phase="background_cancelled", status="cancelled")
             raise
         finally:
@@ -2644,6 +2713,18 @@ class NovelAIPainterPlugin(Star):
                 queue_started = time.perf_counter()
                 try:
                     timeout = max(1, int(self._cfg("queue_timeout", 120) or 120))
+                    if job_kind == "sticker":
+                        if self.lock.locked():
+                            result = GenerationResult(
+                                False,
+                                job_id,
+                                provider,
+                                error_code="sticker_busy",
+                                message="生图通道繁忙，跳过本次表情包。",
+                                attempts=attempts,
+                            )
+                            break
+                        timeout = min(timeout, STICKER_LOCK_TIMEOUT)
                     if not quiet and self.lock.locked() and self._as_bool(self._cfg("show_queue_notice", True)):
                         await self._notify(event, "当前生图通道繁忙，任务已排队。", "queue")
                     await asyncio.wait_for(self.lock.acquire(), timeout=timeout)
@@ -3124,12 +3205,6 @@ class NovelAIPainterPlugin(Star):
         except Exception:
             pass
         event.set_extra("sticker_context", self._sticker_context_text(req))
-        if self._as_bool(self._cfg("sticker_emotion_tool", True), True):
-            req.system_prompt = (req.system_prompt or "") + (
-                "\nWhen the user exchange has a clear emotional reaction, you may call "
-                "novelai_set_emotion once with a short Chinese emotion label and an optional "
-                "visual hint. This is internal metadata and must not be shown in your reply."
-            )
 
     @filter.llm_tool(name=STICKER_EMOTION_TOOL_NAME)
     async def novelai_set_emotion(
@@ -3294,8 +3369,29 @@ class NovelAIPainterPlugin(Star):
 
     @filter.after_message_sent()
     async def sticker_after_reply(self, event: AstrMessageEvent) -> None:
-        if event.get_extra("sticker_final_ready", False) and not event.get_extra("sticker_consumed", False):
-            await self._try_sticker(event, same_bubble=False)
+        if not event.get_extra("sticker_final_ready", False) or event.get_extra("sticker_consumed", False):
+            return
+        if not self._as_bool(self._cfg("sticker_enabled", False)):
+            return
+        try:
+            if any(isinstance(comp, Image) for comp in (event.get_result().chain if event.get_result() else [])):
+                event.set_extra("sticker_consumed", True)
+                return
+        except Exception:
+            pass
+        event.set_extra("sticker_consumed", True)
+        branch = drawing_session.BranchEvent(event)
+        branch.set_extra("sticker_consumed", False)
+        tasks = getattr(self, "_sticker_tasks", None)
+        if tasks is None:
+            self._sticker_tasks = tasks = set()
+        task = asyncio.create_task(self._try_sticker(branch, same_bubble=False))
+        tasks.add(task)
+        def _done(completed: asyncio.Task) -> None:
+            tasks.discard(completed)
+            if not completed.cancelled() and completed.exception() is not None:
+                logger.debug(f"[{PLUGIN_NAME}] 后台表情包任务异常: {type(completed.exception()).__name__}")
+        task.add_done_callback(_done)
 
     # --------------------------- AstrBot handlers ---------------------------
     @filter.llm_tool(name="novelai_generate_image")
@@ -3307,20 +3403,119 @@ class NovelAIPainterPlugin(Star):
         reference_type: str = "",
         subjects: list | str | None = None,
         style: str | None = None,
+        intent: str = "",
     ):
-        """仅在用户明确要求生成、绘制或修改图片时调用；每条用户消息最多生成并发送一张图片。先区分绘画对象与当前聊天人设；角色卡只用于选中的绘画角色，绝不默认合并到其他角色。已知角色无需提前建卡。图片发送后不再绘图；按当前对话自然回应，不套用上次的出图回复，不将图片设想当成剧情事实。
+        """仅在用户明确要求生成、绘制或修改图片时调用；每条用户消息最多调用一次。只需用自然语言填写 intent，角色卡匹配、服饰与提示词由后台独立规划器完成，调用后立即返回受理回执。
 
         Args:
-            prompt(string): 直接写本次完整画面，优先英文 NovelAI / Danbooru Tag。本工具不转述给独立模型。无卡角色用 custom，风景用 subjects=[]。
-            operation(string): generate、img2img 或 reference。普通生图用 generate；剧情锚点模式仅在 use_reference=true 时自动使用选中卡参考图。用户明确要求基于参考图修改时可用 img2img/reference；多人图用 generate。
-            reference_type(string): reference 模式用 character、style 或 both；省略时继承本次选中卡的参考类型。
-            subjects(list[object]): 原生角色数组，每人一项，最多 6 人。source=self 画 AI 自己或使用当前绑定卡；card 配 preset_id 选择卡。明确用内置卡时不要传空数组后重写卡词。custom 可用 prompt 或 appearance_prompt 写角色名外貌，完整描述已在顶层时可省略。人物 prompt 可含服饰。绑定卡身份和画风由插件保留；outfit 是完整服饰，整体替换，空串明确无服饰。state_scope 默认 image 仅本图，剧情实际换装才用 story。省略 outfit 时尊重本次普通描述中的服饰；未描述服饰才沿用当前剧情服饰或默认服饰。use_reference 默认 false。不要使用 appearance_patch 或重写绑定卡的 appearance_prompt。
-            style(string): 仅用户明确改画风时填写本图完整画风，替换原卡画风；常规用卡画图省略，保留原始画师名及权重。无卡画图可自由使用。
+            intent(string): 用简短自然语言描述本次要画的画面、人物、动作、服饰或改图意图，无需写英文 Tag。
+            prompt(string): 仅 main_direct 高级模式使用；直接写本次完整画面英文 Tag。
+            operation(string): generate、img2img 或 reference；默认 generate。
+            reference_type(string): reference 模式用 character、style 或 both；省略时继承角色卡设置。
+            subjects(list[object]): 仅 main_direct 高级模式使用；原生角色数组。
+            style(string): 仅 main_direct 高级模式使用；明确改画风时填写。
         """
-        try:
-            return await self._await_main_image(event, prompt, operation, reference_type, subjects, style)
-        finally:
-            self._restore_image_tool_timeout(event)
+        if self._is_isolated_writer():
+            return await self._submit_isolated_tool(
+                event,
+                intent=intent,
+                prompt=prompt,
+                operation=operation,
+                reference_type=reference_type,
+            )
+        if self._tool_async_submit():
+            return await self._image_tool_entry(
+                event,
+                prompt,
+                operation,
+                reference_type,
+                subjects,
+                style,
+                async_submit=True,
+            )
+        return await self._await_main_image(event, prompt, operation, reference_type, subjects, style)
+
+    async def _submit_isolated_tool(
+        self,
+        event: AstrMessageEvent,
+        *,
+        intent: str = "",
+        prompt: str = "",
+        operation: str = "generate",
+        reference_type: str = "",
+    ) -> str:
+        if event.get_extra("nai_planner_pending"):
+            self._planner_log(event, event.get_extra("nai_main_provider", ""), "main", 0, None,
+                phase="duplicate_tool", status="blocked", drawing_state="queued_or_consumed")
+            return "DRAWING_REQUEST_QUEUED: ENTRY_GATE_BLOCKED_DUPLICATE. 本条绘图已排队，回复后由插件独立执行；无需再调用绘图工具，继续正常回复即可。"
+        if not self._mode_allows("llm_tool"):
+            await self._notify(event, "当前未启用自然语言生图入口。", "error")
+            return "FINAL_IMAGE_TOOL_RESULT: 自然语言生图入口未启用。不要重复调用工具，请简要告知用户。"
+        allowed, reason = self._can_use(event)
+        if not allowed:
+            await self._notify(event, reason, "error")
+            return f"FINAL_IMAGE_TOOL_RESULT: {reason} 不要重复调用工具。"
+        if self._llm_tool_claimed(event):
+            state = event.get_extra("nai_image_status", "accepted")
+            self._planner_log(event, event.get_extra("nai_main_provider", ""), "main", 0, None,
+                phase="duplicate_tool", status="blocked", drawing_state=state)
+            return f"FINAL_IMAGE_TOOL_RESULT: ENTRY_GATE_BLOCKED_DUPLICATE. status={state}. 请勿重复调用绘图工具。"
+
+        if not isinstance(intent, str):
+            return "IMAGE_TOOL_ARGUMENT_ERROR: intent 必须为字符串。请用简短自然语言描述画面意图。"
+        if not isinstance(operation, str) or operation not in {"generate", "img2img", "reference"}:
+            return "IMAGE_TOOL_ARGUMENT_ERROR: operation 只能为 generate、img2img 或 reference。"
+        if not isinstance(reference_type, str) or reference_type not in {"", "character", "style", "both"}:
+            return "IMAGE_TOOL_ARGUMENT_ERROR: reference_type 只能为 character、style 或 both。"
+        drawing_intent = intent.strip() or (prompt.strip() if isinstance(prompt, str) else "")
+        if not drawing_intent:
+            try:
+                drawing_intent = str(event.get_message_str() or "").strip()
+            except Exception:
+                drawing_intent = ""
+        if not drawing_intent:
+            return "IMAGE_TOOL_ARGUMENT_ERROR: 缺少画面意图 intent，请用简短自然语言说明要画的内容。"
+        if len(drawing_intent) > 8000:
+            return "IMAGE_TOOL_ARGUMENT_ERROR: intent 不能超过 8000 字符。"
+
+        provider_id = await self._resolve_planner_provider_id(event, allow_chat_fallback=True)
+        if not provider_id:
+            await self._notify(event, "未找到可用的绘图规划 LLM，请先配置聊天模型或独立绘图 LLM。", "error")
+            return "FINAL_IMAGE_TOOL_RESULT: 未找到可用的绘图规划 LLM，无法提交绘图任务。不要重复调用工具。"
+
+        if not self._claim_llm_tool_invocation(event):
+            return "FINAL_IMAGE_TOOL_RESULT: ENTRY_GATE_BLOCKED_DUPLICATE. 请勿重复调用绘图工具。"
+        self._stamp_drawing(event)
+        req = event.get_extra("nai_main_request")
+        if req is not None:
+            event.set_extra("nai_story_source", getattr(req, "prompt", "") or event.get_message_str())
+            count = max(0, min(30, int(self._cfg("drawing_llm_context_messages", 8))))
+            event.set_extra("nai_planner_context", drawing_session.compact_dialogue(
+                getattr(req, "contexts", None), max_messages=count, max_chars_per_message=1000))
+            if self._as_bool(self._cfg("drawing_llm_use_images", False)):
+                event.set_extra("nai_planner_images", list(getattr(req, "image_urls", None) or [])[:2])
+        view = await self._story_view(event)
+        event.set_extra("nai_planner_view", view)
+        event.set_extra("nai_story_view", view)
+        event.set_extra("nai_planner_provider", provider_id)
+        event.set_extra("nai_planner_allow_fallback", True)
+        event.set_extra("nai_planner_allow_story_scope", True)
+        event.set_extra("nai_image_status", "running")
+        event.set_extra("sticker_consumed", True)
+        await self._bind_drawing_task(event, view)
+        self._retire_and_guard_main_tools(event)
+        await self._submit_drawing_branch(
+            event,
+            {
+                "prompt": drawing_intent,
+                "entry": "isolated_tool",
+                "operation": operation,
+                "reference_type": reference_type,
+                "allow_story_scope": True,
+                "allow_chat_fallback": True,
+            },
+        )
+        return ASYNC_ACCEPT_RECEIPT
 
     async def _await_main_image(self, event, prompt, operation, reference_type, subjects, style):
         if event.get_extra("nai_main_hook_started") is not None and not event.get_extra("nai_main_first_tool_observed", False):
@@ -3330,8 +3525,6 @@ class NovelAIPainterPlugin(Star):
                 elapsed_ms=round((time.perf_counter() - event.get_extra("nai_main_hook_started")) * 1000),
                 timing_scope="main_request_hook_to_first_drawing_tool_not_http",
                 arguments_size=diagnostics.text_size(diagnostics.json_text({"prompt": prompt, "subjects": subjects, "style": style})))
-        # Fast images finish inline as before. Long queue/retry jobs outlive the
-        # Agent's tool deadline, without a second LLM or image request.
         task = asyncio.create_task(self._image_tool_entry(event, prompt, operation, reference_type, subjects, style))
         tasks = getattr(self, "_image_tasks", None)
         if tasks is None:
@@ -3342,21 +3535,8 @@ class NovelAIPainterPlugin(Star):
             if not done.cancelled() and done.exception() is not None:
                 logger.error(f"[{PLUGIN_NAME}] 图片任务异常: {type(done.exception()).__name__}")
         task.add_done_callback(completed)
-        core_timeout = None
-        inline_seconds = IMAGE_TOOL_INLINE_SECONDS
-        tool_budget = event.get_extra("nai_image_tool_budget")
-        if tool_budget is not None:
-            # A pre-execution hook extended only this tool's wait_for boundary.
-            # Await delivery without an intermediate Agent turn or tool receipt.
-            inline_seconds = max(0.001, tool_budget - min(5, tool_budget * 0.25))
-        try:
-            configured = self.context.get_config(event.unified_msg_origin).get("provider_settings", {}).get("tool_call_timeout")
-            if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
-                core_timeout = configured
-                if tool_budget is None:
-                    inline_seconds = max(0.001, configured - min(5, configured * 0.25))
-        except Exception:
-            pass
+        budget = self._image_tool_budget()
+        inline_seconds = max(0.001, budget - min(5, budget * 0.25))
         try:
             done, _ = await asyncio.wait({task}, timeout=inline_seconds)
             if done:
@@ -3368,13 +3548,12 @@ class NovelAIPainterPlugin(Star):
         event.set_extra("nai_image_deferred", True)
         self._planner_log(event, self._provider_name(), "image", 0, None,
             phase="image_tool_deferred", status="running", inline_seconds=inline_seconds,
-            core_tool_timeout_seconds=core_timeout,
             reason="avoid_core_tool_timeout", creates_new_image_request=False)
         return ("FINAL_IMAGE_TOOL_RESULT: status=accepted_background. 本次绘图仍在排队、生成或重试，图片尚未发送。"
                 "插件将继续同一个任务并发送结果，不要重复调用工具，不要声称已完成；自然回应用户一次即可。")
 
     async def _image_tool_entry(self, event, prompt="", operation="generate", reference_type="", subjects=None,
-                                style=None, *, accepted=False, entry="llm_tool", quiet=False):
+                                style=None, *, accepted=False, entry="llm_tool", quiet=False, async_submit=False):
         if not accepted and event.get_extra("nai_planner_pending"):
             self._planner_log(event, event.get_extra("nai_main_provider", ""), "main", 0, None,
                 phase="duplicate_tool", status="blocked", drawing_state="queued_or_consumed")
@@ -3489,21 +3668,21 @@ class NovelAIPainterPlugin(Star):
         if not accepted and not self._claim_llm_tool_invocation(event):
             return "FINAL_IMAGE_TOOL_RESULT: ENTRY_GATE_BLOCKED_DUPLICATE. Do not call any tool again for this message."
         if not accepted:
-            self._retire_main_drawing(event)
+            self._retire_and_guard_main_tools(event)
         self._stamp_drawing(event)
         if view:
             event.set_extra("nai_generation_view", view)
+            frozen_view = event.get_extra("nai_planner_view")
+            min_pos = len(frozen_view.history) if frozen_view is not None else None
             for subject in drawing_subjects:
                 if subject.get("story_card") and subject["state_scope"] == "story" and "outfit" in subject:
-                    self._ledger().remember(view, subject["story_card"], subject["outfit"])
+                    self._ledger().remember(view, subject["story_card"], subject["outfit"], min_position=min_pos)
         event.set_extra("nai_drawing_details", [{"source": s["source"],
             "preset_id": s.get("story_card", s["preset"]).get("id", ""),
             "outfit": s.get("resolved_outfit"), "outfit_source": s.get("outfit_source"),
             "ignored_legacy_fields": s.get("ignored_legacy_fields", []),
             "state_scope": s["state_scope"]} for s in drawing_subjects])
-        if not accepted and self._drawing_llm_id():
-            # Main-model drawings remain available to subsequent /n edits,
-            # without asking the independent model to interpret them again.
+        if not accepted and (self._drawing_llm_id() or self._is_isolated_writer()):
             remembered = []
             for subject in drawing_subjects:
                 item = {key: subject[key] for key in ("source", "prompt", "outfit", "appearance_prompt", "negative_prompt", "use_reference") if key in subject}
@@ -3519,6 +3698,59 @@ class NovelAIPainterPlugin(Star):
             if requested_reference_type in {"character", "style", "both"}
             else None
         )
+        if async_submit:
+            event.set_extra("nai_image_status", "running")
+            event.set_extra("sticker_consumed", True)
+            await self._bind_drawing_task(event, view)
+            branch = drawing_session.BranchEvent(event)
+            tasks = getattr(self, "_image_tasks", None)
+            if tasks is None:
+                self._image_tasks = tasks = set()
+            task = asyncio.create_task(
+                self._execute_image_job(
+                    branch,
+                    normalized_prompt,
+                    resolved_operation,
+                    normalized_reference_type,
+                    active_preset,
+                    character_prompts,
+                    accepted=accepted,
+                    entry=entry,
+                    quiet=quiet,
+                )
+            )
+            tasks.add(task)
+            def _bg_done(completed: asyncio.Task) -> None:
+                tasks.discard(completed)
+                if not completed.cancelled() and completed.exception() is not None:
+                    logger.error(f"[{PLUGIN_NAME}] 后台图片任务异常: {type(completed.exception()).__name__}")
+            task.add_done_callback(_bg_done)
+            return ASYNC_ACCEPT_RECEIPT
+        return await self._execute_image_job(
+            event,
+            normalized_prompt,
+            resolved_operation,
+            normalized_reference_type,
+            active_preset,
+            character_prompts,
+            accepted=accepted,
+            entry=entry,
+            quiet=quiet,
+        )
+
+    async def _execute_image_job(
+        self,
+        event,
+        normalized_prompt: str,
+        resolved_operation: str,
+        normalized_reference_type: str | None,
+        active_preset: dict[str, Any],
+        character_prompts: list[dict[str, str]] | None,
+        *,
+        accepted: bool = False,
+        entry: str = "llm_tool",
+        quiet: bool = False,
+    ) -> str:
         image_started = time.perf_counter()
         event.set_extra("nai_image_status", "running")
         self._planner_log(event, self._provider_name(), "image", 0, None,
@@ -3735,8 +3967,7 @@ class NovelAIPainterPlugin(Star):
 
     # --------------------------- WebUI page APIs ---------------------------
     def _register_web_api(self) -> None:
-        if not WEB_API_AVAILABLE or not hasattr(self.context, "register_web_api"):
-            logger.info(f"[{PLUGIN_NAME}] 当前 AstrBot 版本未提供插件 Pages Web API，跳过页面 API 注册。")
+        if not hasattr(self.context, "register_web_api"):
             return
         routes = [
             ("settings", self.page_settings, ["GET"]),
@@ -3852,6 +4083,7 @@ class NovelAIPainterPlugin(Star):
             "sticker_enabled", "sticker_auto_reference", "sticker_emotion_tool",
             "drawing_llm_use_images",
             "drawing_llm_format_retry", "drawing_llm_debug",
+            "tool_async_submit",
         ):
             if key in fields:
                 fields[key] = self._as_bool(fields[key])
@@ -3957,8 +4189,9 @@ class NovelAIPainterPlugin(Star):
             "error_notify_mode": {"silent", "final_only", "admin_only"},
             "sticker_send_mode": {"after_reply", "same_bubble"},
             "llm_card_mode": {"context", "strict"},
+            "prompt_writer_mode": {"isolated", "main_direct"},
             "drawing_llm_output_mode": {"auto", "tool", "json"},
-            "drawing_llm_context_mode": {"shared", "legacy"},
+            "drawing_llm_context_mode": {"compact", "shared"},
             "drawing_llm_transport": {"auto", "stream", "nonstream"},
             "drawing_llm_reasoning_effort": {"inherit", "low", "medium", "high"},
         }
@@ -3967,7 +4200,7 @@ class NovelAIPainterPlugin(Star):
                 return self._page_error(f"{key} 的值不受支持")
         previous_config = dict(self.config)
         self.config.update(fields)
-        self.config["config_version"] = 7
+        self.config["config_version"] = 8
         try:
             self._save_config()
         except Exception as exc:
@@ -3976,6 +4209,7 @@ class NovelAIPainterPlugin(Star):
             logger.exception(f"[{PLUGIN_NAME}] WebUI 保存配置失败: {exc}")
             return self._page_error("配置写入失败，已撤销本次修改，请检查 AstrBot 日志")
         self._sync_sticker_emotion_tool()
+        self._sync_drawing_tool_state()
         self._sync_marker_filter()
         return json_response({"saved": True, "message": "配置已保存", "config": self._public_config()})
 
@@ -4205,7 +4439,5 @@ class NovelAIPainterPlugin(Star):
             return {"text_to_image": True, "img2img": True, "precise_reference": True, "vibe_transfer": False}
         return {"text_to_image": True, "img2img": True, "precise_reference": False, "vibe_transfer": False}
 
-
-NovelAIPainterPlugin._sync_drawing_tool_schema()
 
 __all__ = ["NovelAIPainterPlugin"]

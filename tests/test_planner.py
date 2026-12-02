@@ -23,9 +23,9 @@ class PlannerTests(unittest.TestCase):
     def make_planner(self, plan=None):
         plugin = self.make_context_plugin()
         plugin.config.update(planner.DEFAULTS)
-        # Existing cases exercise the supported legacy text contract. Native
-        # session sharing and the new default have their own integration tests.
-        plugin.config["drawing_llm_context_mode"] = "legacy"
+        plugin.config["drawing_llm_context_mode"] = "compact"
+        plugin.config["prompt_writer_mode"] = "main_direct"
+        plugin.config["tool_async_submit"] = False
         plugin.config["drawing_llm_provider_id"] = "drawing-provider"
         plan = plan or {"prompt":"window, sunlight", "subjects":[{"source":"self", "outfit":"white dress", "prompt":"smiling"}]}
         plugin.context.llm_generate = AsyncMock(return_value=LLMResponse("assistant", completion_text=json.dumps(plan)))
@@ -258,7 +258,7 @@ class PlannerTests(unittest.TestCase):
         asyncio.run(run())
 
     def test_real_astrbot_reply_hook_and_send_stage_draw_after_text_delivery(self):
-        from astrbot.core.astr_agent_hooks import MainAgentHooks
+        from astrbot.core.astr_agent_runtime.hooks import MainAgentHooks
         from astrbot.core.pipeline.respond.stage import RespondStage
 
         async def run():
@@ -272,10 +272,10 @@ class PlannerTests(unittest.TestCase):
             event.clear_result = lambda: setattr(event, "result", None)
             await self.queue_marker(p,event)
             text = "我站在窗前，穿着白裙。"
-            async def capture_hook(current, kind, response, *args):
+            async def capture_hook(current, kind, response, *args, **kwargs):
                 await p.drawing_capture_reply(current, response)
-            with patch("astrbot.core.astr_agent_hooks.call_event_hook", side_effect=capture_hook):
-                await MainAgentHooks().on_agent_done(SimpleNamespace(context=SimpleNamespace(event=event)),
+            with patch("astrbot.core.astr_agent_runtime.hooks.call_event_hook", side_effect=capture_hook):
+                await MainAgentHooks().on_llm_response(SimpleNamespace(context=SimpleNamespace(event=event)),
                     LLMResponse("assistant", completion_text=text))
             p.context.llm_generate.assert_not_awaited()
             async def generate_after_text(**kwargs):
